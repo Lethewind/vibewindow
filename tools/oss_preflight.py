@@ -125,7 +125,7 @@ def worktree():
         file = ROOT / name
         if file.is_symlink() or not file.is_file() or not file.read_bytes().strip():
             report(name, 0, "MISSING")
-        elif name == "LICENSE" and b"SPDX-License-Identifier: MIT" not in file.read_bytes():
+        elif name == "LICENSE" and (b"MIT License" not in file.read_bytes() or b"Permission is hereby granted, free of charge" not in file.read_bytes()):
             report(name, 0, "LICENSE")
     notices = ROOT / "THIRD_PARTY_NOTICES.md"
     if notices.is_file() and not notices.is_symlink():
