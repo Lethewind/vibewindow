@@ -1,0 +1,129 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+
+// Override with -PpicoRoute=B for the HOA decoder.
+def picoRoute = providers.gradleProperty('picoRoute').getOrElse('A')
+if (!(picoRoute in ['A', 'B'])) throw new GradleException('picoRoute must be A or B')
+
+// The offline Robolectric resolver requires every requested platform in one flat directory.
+def platformJars = layout.buildDirectory.dir('robolectric-platforms')
+def preparePlatforms = tasks.register('prepareRobolectricPlatforms', Sync) {
+    from("${System.getProperty('user.home')}/.m2/repository/org/robolectric/android-all-instrumented") {
+        include '12.1-robolectric-8229987-i7/*.jar', '15-robolectric-13954326-i7/*.jar'
+        eachFile { entry -> entry.path = entry.name }
+        includeEmptyDirs = false
+    }
+    into(platformJars)
+}
+
+android {
+    namespace 'dev.lethewind.vibewindow'
+    compileSdk 37
+    buildToolsVersion '37.0.0'
+
+    defaultConfig {
+        applicationId 'dev.lethewind.vibewindow'
+        minSdk 35
+        targetSdk 35
+        versionCode 5
+        versionName '1.3.1'
+        buildConfigField 'String', 'PICO_ROUTE', '"' + picoRoute + '"'
+    }
+
+    flavorDimensions += 'mode'
+    productFlavors {
+        spatial {
+            dimension 'mode'
+            ndk { abiFilters 'arm64-v8a' }
+        }
+        compat3d {
+            dimension 'mode'
+            applicationIdSuffix '.compat3d'
+            minSdk 32
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    lint {
+        absolutePaths = false
+    }
+
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            maxHeapSize = '2g'
+            // The host JVM needs a Linux build, separate from the Android ABIs.
+            def hostLibrary = providers.systemProperty('pico.hostLibrary').orNull
+            if (hostLibrary) {
+                def library = file(hostLibrary)
+                inputs.file(library)
+                systemProperty 'java.library.path', library.parent
+                systemProperty 'pico.hostLibrary', library.absolutePath
+            }
+            def screenshots = layout.buildDirectory.dir("visual-checks/${name}")
+            outputs.dir(screenshots)
+            systemProperty 'vibe.visualDir', screenshots.get().asFile.absolutePath
+            if (gradle.startParameter.offline) {
+                dependsOn(preparePlatforms)
+                systemProperty 'robolectric.dependency.dir', platformJars.get().asFile.absolutePath
+            }
+        }
+    }
+
+    packaging {
+        jniLibs.useLegacyPackaging = false
+        resources {
+            // AGP excludes these names by default. Keep every contributor's text.
+            excludes.removeAll(['/META-INF/LICENSE', '/META-INF/LICENSE.txt',
+                                '/META-INF/NOTICE', '/META-INF/NOTICE.txt',
+                                '/LICENSE', '/LICENSE.txt', '/NOTICE', '/NOTICE.txt'])
+            merges += ['/META-INF/LICENSE*', '/META-INF/NOTICE*', '/META-INF/AL2.0',
+                       '/META-INF/LGPL2.1', '/LICENSE*', '/NOTICE*']
+        }
+    }
+}
+
+tasks.register('lintDebug') {
+    group = 'verification'
+    description = 'Run Android lint for both debug flavors.'
+    dependsOn 'lintSpatialDebug', 'lintCompat3dDebug'
+}
+
+dependencies {
+    implementation 'androidx.activity:activity:1.10.1'
+    implementation 'androidx.core:core-ktx:1.16.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime:2.10.0'
+    implementation 'androidx.savedstate:savedstate:1.4.0'
+    implementation 'androidx.collection:collection:1.5.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    // The module-wide Compose compiler checks the runtime even for the View-only flavor.
+    compat3dCompileOnly 'androidx.compose.runtime:runtime:1.10.4'
+    testCompat3dImplementation 'androidx.compose.runtime:runtime:1.10.4'
+
+    spatialImplementation platform('com.pico.spatial:bom:6.3.4')
+    spatialImplementation 'com.pico.spatial.foundation:foundation'
+    spatialImplementation 'com.pico.spatial.core:core'
+    spatialImplementation 'com.pico.spatial.ui:platform'
+    spatialImplementation 'com.pico.spatial.ui:foundation'
+    spatialImplementation 'androidx.activity:activity-compose:1.10.1'
+
+    testImplementation 'org.robolectric:robolectric:4.17'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+configurations.configureEach {
+    if (name.toLowerCase(Locale.ROOT).contains('spatial')) {
+        exclude group: 'androidx.compose.ui', module: 'ui'
+        exclude group: 'androidx.compose.ui', module: 'ui-graphics'
+        exclude group: 'androidx.compose.ui', module: 'ui-text'
+        exclude group: 'androidx.compose.foundation', module: 'foundation'
+    }
+}

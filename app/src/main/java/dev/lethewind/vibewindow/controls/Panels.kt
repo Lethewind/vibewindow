@@ -1,0 +1,323 @@
+package dev.lethewind.vibewindow.controls
+
+import android.content.Context
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.LinearLayout
+import androidx.core.view.doOnLayout
+import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
+import dev.lethewind.vibewindow.Backdrop
+import dev.lethewind.vibewindow.CHAMPAGNE
+import dev.lethewind.vibewindow.DayPeriod
+import dev.lethewind.vibewindow.FocusState
+import dev.lethewind.vibewindow.FrameStyle
+import dev.lethewind.vibewindow.PEARL
+import dev.lethewind.vibewindow.Placement
+import dev.lethewind.vibewindow.SILVER
+import dev.lethewind.vibewindow.Scene
+import dev.lethewind.vibewindow.Track
+import dev.lethewind.vibewindow.WindowActions
+import dev.lethewind.vibewindow.WindowState
+import dev.lethewind.vibewindow.fade
+import dev.lethewind.vibewindow.validRadioUri
+import java.util.Locale
+
+internal class ScenePanel(context: Context, actions: WindowActions, backdrop: Backdrop?, close: () -> Unit) :
+    DeckPanel(context, "窗景与光线", backdrop, close) {
+    override val preferredWidth = 608
+    private val scenes = Scene.entries.associateWith { scene ->
+        val glyph = when (scene) {
+            Scene.TOKYO -> Glyph.CITY
+            Scene.ALPS -> Glyph.PEAKS
+            Scene.CABIN -> Glyph.CABIN
+            Scene.AURORA -> Glyph.SKY
+            Scene.VIDEO -> Glyph.VIDEO
+            Scene.PHOTO -> Glyph.PHOTO
+        }
+        val description = if (scene.local) "导入${scene.title}" else scene.title
+        button(scene.title, description) { actions.selectScene(scene) }.apply {
+            icon(glyph, 25, above = true)
+            minHeight = dp(78)
+        }
+    }
+    private val document = label("", 13, SILVER).apply {
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.MIDDLE
+    }
+    private val originalMute = DeckSwitch(context, "原声静音", actions::setSoundtrackMuted)
+    private val originalLevel = Slider(context, "原声音量") { actions.setSoundtrackLevel(it / 100f) }
+    private val automatic = button("自动", "自动时段") { actions.previewPeriod(null) }
+    private val periods = DayPeriod.entries.associateWith { period ->
+        button(period.title) { actions.previewPeriod(period) }
+    }
+    private val daylight = label("", 13, SILVER)
+    private val frames = FrameStyle.entries.associateWith { frame ->
+        val glyph = when (frame) {
+            FrameStyle.PORTAL -> Glyph.PORTAL
+            FrameStyle.WOOD -> Glyph.WALNUT
+            FrameStyle.TRAIN -> Glyph.PORTHOLE
+            FrameStyle.FROST -> Glyph.FROSTED
+        }
+        button(frame.title) { actions.selectFrame(frame) }.apply {
+            icon(glyph, 21, above = true)
+            minHeight = dp(64)
+        }
+    }
+    private val brightness = Slider(context, "景观亮度") { actions.setBrightness(it / 100f) }
+
+    init {
+        choices(scenes.values)
+        row(document, 8)
+        row(originalMute, 6)
+        row(originalLevel)
+        row(daylight, 12)
+        choices(listOf(automatic) + periods.values, space = 6)
+        section("窗框")
+        choices(frames.values)
+        row(brightness, 8)
+    }
+
+    override fun bind(state: WindowState) {
+        scenes.forEach { (scene, button) -> button.isSelected = state.scene == scene }
+        document.text = state.media?.title
+        document.isVisible = !document.text.isNullOrBlank()
+        originalMute.isVisible = state.scene == Scene.VIDEO
+        originalLevel.isVisible = state.scene == Scene.VIDEO
+        originalMute.bind(state.soundtrackMuted)
+        originalLevel.bind(state.soundtrackLevel)
+        automatic.isSelected = state.preview == null
+        periods.forEach { (period, button) -> button.isSelected = state.preview == period }
+        daylight.text = if (state.preview == null) "随当地时间 · ${state.period.title}" else "时段预览 · ${state.period.title}"
+        frames.forEach { (frame, button) -> button.isSelected = state.frame == frame }
+        brightness.bind(state.brightness)
+    }
+}
+
+/** The sound field beside the faders, or the faders alone where a window is too narrow for both. */
+private class FieldAndFaders(context: Context, private val field: View, private val faders: Collection<View>) :
+    ViewGroup(context) {
+    private val gap = dp(18)
+
+    init {
+        addView(field)
+        faders.forEach { addView(it) }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val side = if (width >= dp(560)) minOf(dp(260), width * 38 / 100) else 0
+        val room = if (side == 0) width else width - side - gap
+        var height = 0
+        for (fader in faders) {
+            fader.measure(MeasureSpec.makeMeasureSpec(room, MeasureSpec.EXACTLY), MeasureSpec.UNSPECIFIED)
+            height += fader.measuredHeight
+        }
+        field.measure(MeasureSpec.makeMeasureSpec(side, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(if (side == 0) 0 else height, MeasureSpec.EXACTLY))
+        setMeasuredDimension(width, height)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        field.layout(0, 0, field.measuredWidth, field.measuredHeight)
+        val x = if (field.measuredWidth == 0) 0 else field.measuredWidth + gap
+        var y = 0
+        for (fader in faders) {
+            fader.layout(x, y, x + fader.measuredWidth, y + fader.measuredHeight)
+            y += fader.measuredHeight
+        }
+    }
+}
+
+internal class MixPanel(context: Context, private val actions: WindowActions, backdrop: Backdrop?, close: () -> Unit) :
+    DeckPanel(context, "空间混音", backdrop, close) {
+    private val mute = button("静音") { actions.toggleMute() }.apply {
+        icon(Glyph.MUTE, 18)
+        stateDescription = "有声"
+    }
+    private val tracks = Track.entries.associateWith { track ->
+        Slider(context, track.title, track.position) { actions.setLevel(track, it / 100f) }
+    }
+    private val field = SoundField(context)
+    private val coexist = DeckSwitch(context, "与视频 / 阅读共存", actions::setCoexist)
+    override val preferredWidth = 768
+    private val load = button("载入", "载入混音") { actions.loadPreset() }
+    private val addressError = label("请输入有效的 HTTPS 电台地址", 13, CHAMPAGNE).apply {
+        visibility = GONE
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    private val url = EditText(context).apply {
+        contentDescription = "HTTPS 电台地址"
+        hint = "https://…"
+        setHintTextColor(PEARL.fade(.5f))
+        setTextColor(PEARL)
+        textSize = 14f
+        isSingleLine = true
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        isSaveEnabled = false
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
+        background = surface()
+        minHeight = dp(48)
+        setPadding(dp(12), 0, dp(12), 0)
+        doAfterTextChanged { addressError.visibility = GONE }
+        setOnEditorActionListener { _, action, key ->
+            if (action == EditorInfo.IME_ACTION_GO ||
+                (key?.keyCode == KeyEvent.KEYCODE_ENTER && key.action == KeyEvent.ACTION_DOWN)) {
+                startRadio()
+                true
+            } else false
+        }
+    }
+    private var appliedUrl = ""
+    private var radioOn = false
+    private val radio = button("开启电台", "电台开关") {
+        if (radioOn) actions.setRadio(appliedUrl, false) else startRadio()
+    }.apply { stateDescription = "已关闭" }
+
+    init {
+        header.addView(mute, 1, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        row(FieldAndFaders(context, field, tracks.values))
+        val save = button("保存", "保存混音") { actions.savePreset() }
+        val reset = button("重置", "重置混音") { actions.resetMix() }
+        choices(listOf(save, load, reset), space = 8)
+        row(coexist, 8)
+        section("网络电台 · HTTPS")
+        row(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(url, LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(radio, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        })
+        row(addressError, 6)
+    }
+
+    private fun startRadio() {
+        val address = url.text.toString().trim()
+        if (!validRadioUri(address)) {
+            addressError.visibility = VISIBLE
+            url.requestFocus()
+            addressError.doOnLayout { it.requestRectangleOnScreen(Rect(0, 0, it.width, it.height)) }
+            return
+        }
+        windowInsetsController?.hide(WindowInsets.Type.ime())
+        url.clearFocus()
+        if (url.text.toString() != address) url.setText(address)
+        actions.setRadio(address, true)
+    }
+
+    override fun bind(state: WindowState) {
+        field.bind(state.levels, state.muted)
+        coexist.bind(state.coexist)
+        tracks.forEach { (track, slider) -> slider.bind(state.levels[track] ?: 0f) }
+        if (mute.isSelected != state.muted) {
+            mute.isSelected = state.muted
+            mute.text = if (state.muted) "已静音" else "静音"
+            mute.stateDescription = if (state.muted) "已静音" else "有声"
+        }
+        load.isEnabled = state.hasPreset
+        // A clock tick or a focus move onto the switch must not replace an unsubmitted draft.
+        if (state.radioUrl != appliedUrl) {
+            if (!url.hasFocus() && url.text.toString() == appliedUrl) url.setText(state.radioUrl)
+            appliedUrl = state.radioUrl
+        }
+        if (radioOn != state.radioOn) {
+            radioOn = state.radioOn
+            radio.isSelected = radioOn
+            radio.text = if (radioOn) "关闭电台" else "开启电台"
+            radio.stateDescription = if (radioOn) "已开启" else "已关闭"
+        }
+    }
+}
+
+internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: Backdrop?, close: () -> Unit) :
+    DeckPanel(context, "小组件", backdrop, close) {
+    private val clock = DeckSwitch(context, "时钟组件", actions::showClock)
+    private val focus = DeckSwitch(context, "专注组件", actions::showFocus)
+    private val positions = Placement.entries.associateWith { placement ->
+        button(placement.title) { actions.setPlacement(placement) }
+    }
+    private val hour12 = button("12 小时", "12 小时制") { actions.setHour24(false) }
+    private val hour24 = button("24 小时", "24 小时制") { actions.setHour24(true) }
+    private val dimmer = Slider(context, "时钟亮度") { actions.setClockBrightness(it / 100f) }
+    private var durations = FocusState()
+    private val work = Slider(context, "专注时长", minutes = 120) {
+        actions.setDurations(it, durations.breakMinutes)
+    }
+    private val rest = Slider(context, "休息时长", minutes = 60) {
+        actions.setDurations(durations.workMinutes, it)
+    }
+
+    init {
+        choices(listOf(clock, focus))
+        choices(positions.values, space = 6, title = "排布")
+        choices(listOf(hour12, hour24), space = 6, title = "时制")
+        row(dimmer)
+        row(work)
+        row(rest)
+    }
+
+    override fun bind(state: WindowState) {
+        clock.bind(state.clockVisible)
+        focus.bind(state.focusVisible)
+        positions.forEach { (position, button) -> button.isSelected = state.placement == position }
+        hour12.isSelected = !state.hour24
+        hour24.isSelected = state.hour24
+        dimmer.bind(state.clockBrightness)
+        durations = state.focus
+        work.bind(durations.workMinutes)
+        rest.bind(durations.breakMinutes)
+    }
+}
+
+internal val WindowState.hasSleepTimer: Boolean
+    get() = sleepMinutes > 0 || sleepRemainingSeconds > 0
+
+internal class SleepPanel(context: Context, actions: WindowActions, backdrop: Backdrop?, close: () -> Unit) :
+    DeckPanel(context, "睡眠定时", backdrop, close) {
+    private val remaining = label("未开启", 30, PEARL).apply {
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        fontFeatureSettings = "tnum"
+        setPadding(0, dp(6), 0, dp(18))
+    }
+    private val presets = listOf(15, 30, 45, 60).associateWith { minutes ->
+        button("$minutes 分钟", "睡眠 $minutes 分钟") { actions.setSleep(minutes) }
+    }
+    private val cancel = button("取消定时", "取消睡眠定时", quiet = true) { actions.setSleep(0) }
+    private var lastSeconds: Int? = null
+
+    init {
+        row(remaining)
+        choices(presets.values)
+        row(cancel, 6)
+    }
+
+    override fun bind(state: WindowState) {
+        presets.forEach { (minutes, button) -> button.isSelected = minutes == state.sleepMinutes }
+        val seconds = if (state.hasSleepTimer) state.sleepRemainingSeconds.coerceAtLeast(0) else null
+        cancel.isEnabled = state.hasSleepTimer
+        if (lastSeconds == seconds) return
+        lastSeconds = seconds
+        remaining.text = if (seconds != null) {
+            SpannableString(String.format(Locale.ROOT, "剩余 %02d:%02d", seconds / 60, seconds % 60)).apply {
+                setSpan(RelativeSizeSpan(.5f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(SILVER), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        } else "未开启"
+    }
+}

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name" translatable="false">VibeWindow</string>
+    <style name="Theme.VibeWindow" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:colorAccent">#F5F5F7</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

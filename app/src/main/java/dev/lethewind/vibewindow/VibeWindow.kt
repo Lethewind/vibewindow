@@ -1,0 +1,338 @@
+package dev.lethewind.vibewindow
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Path
+import android.graphics.Typeface
+import android.net.Uri
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.isVisible
+import dev.lethewind.vibewindow.audio.Soundscape
+import dev.lethewind.vibewindow.audio.SpatialSoundscape
+import dev.lethewind.vibewindow.audio.sceneMix
+import dev.lethewind.vibewindow.controls.ControlDeck
+import dev.lethewind.vibewindow.controls.hoverRing
+import dev.lethewind.vibewindow.scenery.AlpsScenery
+import dev.lethewind.vibewindow.scenery.AuroraScenery
+import dev.lethewind.vibewindow.scenery.CabinScenery
+import dev.lethewind.vibewindow.scenery.TokyoScenery
+import dev.lethewind.vibewindow.widgets.WidgetLayer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+internal class VibeWindow(
+    context: Context,
+    private val stage: StageAction? = null,
+    private val session: WindowSession = WindowSession(context.applicationContext, ::sceneMix),
+    private val soundFactory: (Context, (Float) -> Unit) -> Soundscape = ::SpatialSoundscape
+) : FrameLayout(context), WindowSession.Host {
+    private val backdrop = Backdrop()
+    private val landscape = LandscapeView(context, backdrop)
+    private val light = View(context)
+    private val frame = WindowFrame(context, backdrop)
+    private val softwareClip = Path()
+    private val opening = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            val inset = frame.aperture.toInt()
+            outline.setRoundRect(inset, inset, view.width - inset, view.height - inset, frame.apertureRadius)
+        }
+    }
+    private val overlay = FrameLayout(context)
+    private val dimmer = View(context).apply { setBackgroundColor(Color.BLACK) }
+    private val widgets = WidgetLayer(context, session, backdrop)
+    private val deck = ControlDeck(context, session, backdrop)
+    private val shade = View(context).apply {
+        setBackgroundColor(Color.BLACK)
+        isVisible = false
+        contentDescription = "轻触唤醒"
+        setOnClickListener { session.setSleep(0) }
+    }
+    private val stageButton = stage?.let { action ->
+        TextView(context).apply {
+            text = action.title
+            textSize = 14f
+            setTextColor(PEARL)
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = Glass(this, backdrop, 24)
+            foreground = hoverRing(24)
+            isFocusable = true
+            setOnClickListener { action.perform() }
+        }
+    }
+    private var videoPane: VideoPane? = null
+    private var photoJob: Job? = null
+    private var rendered: WindowState? = null
+    private var active = false
+    private val bindings = WindowBindings(this, stage?.owner, ::activate, session::importMedia, ::handleBack, ::handleEscape)
+    private var heldKey: KeyPress? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            session.tick()
+            val fading = session.changingLight || session.gain in 0.000001f..0.999999f
+            postDelayed(this, if (fading) 50L else 250L)
+        }
+    }
+
+    init {
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, frame.radius)
+            }
+        }
+        landscape.outlineProvider = opening
+        landscape.clipToOutline = true
+        addView(landscape)
+        addView(light)
+        addView(frame)
+        addView(dimmer)
+        addView(overlay)
+        overlay.addView(widgets)
+        stageButton?.let { overlay.addView(it, LayoutParams(dp(112), dp(48), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            .apply { topMargin = dp(28) }) }
+        overlay.addView(deck)
+        addView(shade)
+        setOnClickListener {
+            if (!deck.dismissPanel()) session.toggleControls()
+        }
+        render()
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val inset = frame.contentInset
+        (overlay.layoutParams as LayoutParams).setMargins(inset, inset, inset, inset)
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        if (canvas.isHardwareAccelerated) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        // Software canvases have no RenderNode to apply clipToOutline.
+        softwareClip.rewind()
+        softwareClip.addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), frame.radius, frame.radius,
+            Path.Direction.CW)
+        val checkpoint = canvas.save()
+        canvas.clipPath(softwareClip)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(checkpoint)
+    }
+
+    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+        val inset = frame.aperture.toInt().toFloat()
+        if (canvas.isHardwareAccelerated || inset == 0f || (child !== landscape && child !== videoPane)) {
+            return super.drawChild(canvas, child, drawingTime)
+        }
+        softwareClip.rewind()
+        softwareClip.addRoundRect(inset, inset, width - inset, height - inset, frame.apertureRadius,
+            frame.apertureRadius, Path.Direction.CW)
+        val checkpoint = canvas.save()
+        canvas.clipPath(softwareClip)
+        return super.drawChild(canvas, child, drawingTime).also { canvas.restoreToCount(checkpoint) }
+    }
+
+    // The frame decides how much of the scenery shows. It calls this whenever its profile changes.
+    override fun invalidateOutline() {
+        super.invalidateOutline()
+        landscape.invalidateOutline()
+        videoPane?.invalidateOutline()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Release the previous host's launcher before registering the same session key.
+        session.attach(this)
+        bindings.bind()
+    }
+
+    override fun onDetachedFromWindow() {
+        deactivate()
+        super.onDetachedFromWindow()
+    }
+
+    override fun deactivate() {
+        session.detach(this)
+        bindings.unbind()
+    }
+
+    private fun activate(visible: Boolean) {
+        if (active == visible) return
+        active = visible
+        if (visible) {
+            session.tick()
+            render()
+            session.playback.resume(soundFactory)
+            post(tick)
+        } else {
+            heldKey = null
+            removeCallbacks(tick)
+            keepScreenOn = false
+            landscape.moving = false
+            videoPane?.bind(null)
+            cancelPhoto()
+            session.playback.pause()
+        }
+    }
+
+    private fun handleBack(): Boolean {
+        when {
+            session.asleep -> session.setSleep(0)
+            !session.state.controlsVisible -> session.toggleControls()
+            deck.dismissPanel() -> Unit
+            else -> return false
+        }
+        return true
+    }
+
+    // A pointer can open the panel without moving keyboard focus into the deck.
+    private fun handleEscape(event: KeyEvent): Boolean =
+        event.keyCode == KeyEvent.KEYCODE_ESCAPE && active && !session.asleep &&
+            deck.hasPanel && deck.dispatchKeyEvent(event)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (handleEscape(event)) return true
+        val handles = event.keyCode == KeyEvent.KEYCODE_MENU || session.asleep ||
+            (!session.state.controlsVisible && event.keyCode in revealKeys)
+        if (!handles && heldKey?.code != event.keyCode) return super.dispatchKeyEvent(event)
+        val key = KeyPress(event.keyCode, event.downTime, session.asleep)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) heldKey = key
+        if (event.action == KeyEvent.ACTION_UP && heldKey?.code == event.keyCode) {
+            val matched = heldKey == key
+            heldKey = null
+            if (handles && matched && !event.isCanceled) {
+                if (session.asleep) session.setSleep(0) else session.toggleControls()
+            }
+        }
+        return true
+    }
+
+    override fun pickMedia(scene: Scene) {
+        if (!bindings.pick(scene)) notifyUser("设备上没有可用的文件选择器")
+    }
+
+    override fun notifyUser(message: String) =
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+
+    override fun intervalFinished() {
+        widgets.flash()
+        session.playback.chime()
+    }
+
+    override fun render() {
+        val state = session.state
+        val awake = active && !session.asleep
+        val previous = rendered
+        val replacingPhoto = state.scene == Scene.PHOTO && previous?.media != state.media
+        if (previous?.scene != state.scene || replacingPhoto) {
+            cancelPhoto()
+            display(state.scene)
+        }
+        val color = session.ambience.overlayColor
+        if (landscape.ambientColor != color) {
+            landscape.ambientColor = color
+            light.setBackgroundColor(color)
+        }
+        if (previous != state) {
+            frame.style = state.frame
+            frame.compact = state.compact
+            dimmer.alpha = 0.92f * (1f - state.brightness)
+            backdrop.dim = dimmer.alpha
+            if (!state.controlsVisible) deck.dismissPanel()
+            deck.isVisible = state.controlsVisible
+            if (previous?.controlsVisible == false && state.controlsVisible) deck.surfaceIn()
+            stageButton?.isVisible = state.controlsVisible
+            deck.bind(state)
+            widgets.isVisible = !state.compact
+            widgets.bind(state)
+            contentDescription = when {
+                state.compact -> "退出并排挂窗"
+                state.controlsVisible -> "隐藏控制栏"
+                else -> "显示控制栏"
+            }
+            rendered = state
+        }
+
+        shade.isVisible = session.gain < 1f
+        shade.alpha = 1f - session.gain
+        shade.isClickable = session.asleep
+        shade.isFocusable = session.asleep
+        keepScreenOn = awake
+        landscape.moving = awake && state.scene != Scene.VIDEO
+        if (!awake) {
+            cancelPhoto()
+        } else if (state.scene == Scene.PHOTO && photoJob == null) {
+            loadPhoto(requireNotNull(state.media).uri)
+        }
+        videoPane?.bind(if (awake) session.video else null)
+    }
+
+    private fun cancelPhoto() {
+        photoJob?.cancel()
+        photoJob = null
+    }
+
+    private fun loadPhoto(uri: Uri) {
+        photoJob = CoroutineScope(Dispatchers.Main).launch {
+            val photo = session.documents.photo(uri)
+            if (photo == null) session.mediaFailed(uri) else landscape.scenery = photo
+        }
+    }
+
+    private fun display(scene: Scene) {
+        if (!scene.local || landscape.scenery == null || landscape.scenery is LocalPhoto) {
+            landscape.scenery = when (session.backdrop) {
+                Scene.TOKYO -> TokyoScenery(context.assets)
+                Scene.ALPS -> AlpsScenery(context.assets)
+                Scene.CABIN -> CabinScenery(context.assets)
+                Scene.AURORA -> AuroraScenery(context.assets)
+                Scene.VIDEO, Scene.PHOTO -> error("Local media needs a built-in backdrop")
+            }
+        }
+        landscape.isVisible = true
+        if (scene == Scene.VIDEO) {
+            // Cover the texture with the last scenery until the first decoded frame arrives.
+            val cover = landscape.scenery
+            videoPane = VideoPane(context, session.playback.video) { ready ->
+                landscape.isVisible = !ready
+                // Stop sampling the cover for glass while the video is visible.
+                if (ready) {
+                    landscape.scenery = null
+                } else if (landscape.scenery == null) {
+                    landscape.scenery = cover
+                }
+            }.also {
+                it.outlineProvider = opening
+                it.clipToOutline = true
+                addView(it, 0)
+            }
+        } else {
+            videoPane?.let {
+                it.bind(null)
+                removeView(it)
+            }
+            videoPane = null
+        }
+    }
+
+    private data class KeyPress(val code: Int, val downTime: Long, val asleep: Boolean)
+
+    private companion object {
+        val revealKeys = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE)
+    }
+}

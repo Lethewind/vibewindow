@@ -1,0 +1,27 @@
+def spatialMavenUrl = providers.gradleProperty('picoSpatialMavenUrl').orNull?.trim() ?:
+        providers.environmentVariable('PICO_SPATIAL_MAVEN_URL').orNull?.trim()
+def localConfig = file('local.properties')
+if (!spatialMavenUrl && localConfig.isFile()) {
+    def props = new Properties()
+    localConfig.withInputStream { props.load(it) }
+    spatialMavenUrl = props.getProperty('pico.spatial.maven.url')?.trim()
+}
+
+dependencyResolutionManagement {
+    repositories {
+        if (spatialMavenUrl) {
+            maven {
+                url = uri(spatialMavenUrl)
+                content { includeGroupByRegex "com[.]pico[.].*" }
+            }
+        }
+        google {
+            content { includeGroupByRegex "androidx[.].*|com[.]android.*|com[.]google.*" }
+        }
+        mavenCentral {
+            content { excludeGroupByRegex "com[.]pico[.].*" }
+        }
+    }
+}
+rootProject.name = 'VibeWindow'
+include ':app'
