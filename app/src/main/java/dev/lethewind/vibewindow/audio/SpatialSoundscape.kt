@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.Process
 import dev.lethewind.vibewindow.Track
 import java.nio.ByteBuffer
+import java.util.concurrent.locks.LockSupport
 
 class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> Unit) : Soundscape {
     private val assets = context.applicationContext.assets
@@ -46,6 +47,8 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
             val wake = activeGeneration != null && !mix.audible && next.audible
             mix = next
             if (wake) {
+                // A bell alone only borrowed the focus. Continuous sound asks for its own.
+                if (session?.brief == true) session?.end()
                 // A quick unmute can arrive after the fade but before AudioTrack drains.
                 // Drop the previous scene's partial native block and reverberation tail.
                 val previous = mixer
@@ -71,11 +74,11 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
         }
     }
 
-    override fun chime() {
+    override fun chime(resting: Boolean) {
         enqueue {
             if (activeGeneration != null && mix.master > 0f) {
                 startSession()
-                session?.chime()
+                session?.chime(resting)
             }
         }
     }
@@ -115,8 +118,10 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
     }
 
     private inner class Session : Runnable, AudioManager.OnAudioFocusChangeListener {
+        /** Nothing but the bell is audible, so other players may carry on beneath it. */
+        val brief = !mix.audible
         val request: AudioFocusRequest = AudioFocusRequest.Builder(
-            if (mixing) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN
+            if (mixing || brief) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN
         )
             .setAudioAttributes(attributes)
             // Receive CAN_DUCK ourselves so the two external players follow the same curve as PCM.
@@ -170,8 +175,8 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
             }
         }
 
-        fun chime() {
-            if (!suspended) mixer?.chime()
+        fun chime(resting: Boolean) {
+            if (!suspended) mixer?.chime(resting)
         }
 
         fun open() {
@@ -240,7 +245,7 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
                 // Push a buffer of zeros after a fade or the bell tail before
                 // flushing the device, otherwise queued audio would be cut off.
                 if (silentFrames >= bufferFrames && !mix.audible && !mixer.ringing) {
-                    end()
+                    end(fade = false)
                     return
                 }
                 val playing = mixer.render(pcm, mix, focusGain, blockStartNs(track))
@@ -251,18 +256,18 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
             val written = try {
                 track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
             } catch (_: RuntimeException) {
-                end()
+                end(fade = false)
                 return
             }
             when {
                 written == AudioTrack.ERROR_DEAD_OBJECT && !rebuilt -> {
                     rebuilt = true
-                    releaseOutput()
+                    releaseOutput(fade = false)
                     open()
                 }
-                written < 0 -> end()
+                written < 0 -> end(fade = false)
                 written == 0 -> {
-                    if (++emptyWrites >= 200) end() else worker.postDelayed(this, 5L)
+                    if (++emptyWrites >= 200) end(fade = false) else worker.postDelayed(this, 5L)
                 }
                 else -> {
                     emptyWrites = 0
@@ -272,14 +277,42 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
             }
         }
 
-        private fun releaseOutput() {
+        /**
+         * Play one last ramp to zero before the track closes, instead of cutting the waveform.
+         * This runs on the audio looper in real time. A device that stops accepting data ends it early.
+         */
+        private fun fadeOut(track: AudioTrack, source: SoundscapeMixer) {
+            if (source.muted) return
+            var stalled = 0
+            while (true) {
+                while (offset < pcm.size) {
+                    val written = track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    if (written < 0) return
+                    if (written > 0) {
+                        offset += written
+                        stalled = 0
+                    } else {
+                        if (++stalled > 12) return
+                        LockSupport.parkNanos(5_000_000L)
+                    }
+                }
+                if (source.muted) break
+                source.render(pcm, mix, 0f, blockStartNs(track))
+                offset = 0
+            }
+            // The end of the ramp is still queued in the device.
+            LockSupport.parkNanos(bufferFrames * 1_000_000_000L / SAMPLE_RATE)
+        }
+
+        private fun releaseOutput(fade: Boolean = true) {
             worker.removeCallbacks(this)
             val track = output ?: return
             output = null
             val previous = mixer
             mixer = null
-            previous?.close()
             main.post { if (!closed) outputChanged(0f) }
+            if (fade && previous != null) runCatching { fadeOut(track, previous) }
+            previous?.close()
             // A disconnected route can fail on pause; still release the track and focus.
             runCatching {
                 track.pause()
@@ -288,10 +321,10 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
             runCatching { track.release() }
         }
 
-        fun end() {
+        fun end(fade: Boolean = true) {
             if (session !== this) return
             session = null
-            releaseOutput()
+            releaseOutput(fade)
             runCatching { audio?.abandonAudioFocusRequest(request) }
         }
     }

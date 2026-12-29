@@ -83,7 +83,8 @@ internal class WindowPlayback(private val app: Context, private val session: Win
     }
 
     fun chime() {
-        if (playing && !session.state.muted) audio?.chime()
+        val state = session.state
+        if (playing && !state.muted && state.focusChime) audio?.chime(state.focus.resting)
     }
 
     fun pushPose(pose: ByteBuffer) {

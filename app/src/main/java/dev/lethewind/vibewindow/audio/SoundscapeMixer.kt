@@ -30,6 +30,8 @@ private fun levels(
 
 internal const val SAMPLE_RATE = 48000
 internal const val BLOCK_FRAMES = SAMPLE_RATE / 100
+/** 200 ms. Scenes, presets, single faders, mute and ducking all cross over on this ramp. */
+internal const val RAMP_FRAMES = SAMPLE_RATE / 5
 
 /** Snapshot the caller's map once, outside the audio loop. */
 internal class Mix @JvmOverloads constructor(
@@ -62,7 +64,7 @@ private class Gain {
     fun rampTo(level: Float) {
         if (target == level) return
         target = level
-        remaining = SAMPLE_RATE / 40 // 25 ms, with an exact zero at the end of a fade.
+        remaining = RAMP_FRAMES // With an exact zero at the end of a fade.
         step = (target - value) / remaining
     }
 
@@ -73,9 +75,8 @@ private class Gain {
     }
 
     fun next(): Float {
-        if (remaining > 0) {
-            value = if (--remaining == 0) target else value + step
-        }
+        // Measured from the end, so that thousands of small steps cannot add up to an offset.
+        if (remaining > 0) value = target - step * --remaining
         return value
     }
 }
@@ -135,7 +136,8 @@ internal class SoundscapeMixer(
     val ringing: Boolean get() = bell.ringing
     val muted: Boolean get() = master.silent
 
-    fun chime() = bell.strike()
+    @JvmOverloads
+    fun chime(resting: Boolean = true) = bell.strike(resting)
 
     // Close on the rendering thread after synchronizing with the sole pose producer.
     @Synchronized
@@ -183,10 +185,11 @@ internal class SoundscapeMixer(
         }
 
         val playing = mixVoices(stereo, mix, startNs) || bell.ringing
+        // The bell keeps its own short room. It never enters the native source list.
+        bell.addTo(stereo)
         for (i in stereo.indices step 2) {
-            val ring = bell.next()
-            val left = stereo[i] + ring
-            val right = stereo[i + 1] + ring
+            val left = stereo[i]
+            val right = stereo[i + 1]
             val gain = master.next() * limiterGain(left, right)
             stereo[i] = left * gain
             stereo[i + 1] = right * gain

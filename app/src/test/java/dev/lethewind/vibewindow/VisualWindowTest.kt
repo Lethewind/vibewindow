@@ -36,6 +36,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowMediaPlayer
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
@@ -77,7 +78,11 @@ class VisualWindowTest {
             if (active) activationCount++
         }
         override fun close() { closed = true }
-        override fun chime() { chimes++ }
+        val bells = mutableListOf<Boolean>()
+        override fun chime(resting: Boolean) {
+            chimes++
+            bells += resting
+        }
     }
 
     @Before fun mount() {
@@ -767,6 +772,7 @@ class VisualWindowTest {
 
     @Test fun focusButtonsOperateWhileLandscapeAndClockAreVisible() {
         session.showFocus(true)
+        session.setControlsPinned(true)
         session.setDurations(2, 1)
         tapLabel("开始")
         assertTrue(session.state.focus.running)
@@ -781,6 +787,7 @@ class VisualWindowTest {
 
     @Test fun resettingDuringBreakClearsRoundsOnScreenAndAfterReopening() {
         session.showFocus(true)
+        session.setControlsPinned(true)
         session.setDurations(1, 5)
         tapLabel("开始")
         elapsed = 60_000
@@ -885,6 +892,221 @@ class VisualWindowTest {
         height = 480
         session.setPlacement(Placement.LEFT)
         snapshot("compact")
+    }
+
+    private fun hover(action: Int, x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, action, x, y, 0)
+        event.source = android.view.InputDevice.SOURCE_MOUSE
+        try {
+            window.dispatchGenericMotionEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun idle(millis: Long) {
+        elapsed += millis
+        session.tick()
+    }
+
+    @Test fun anUntouchedDockFadesToAHandleAndAnyTapBringsItBack() {
+        val deck = window.descendants.filterIsInstance<ControlDeck>().single()
+        idle(4_999)
+        assertTrue(session.state.controlsVisible)
+        // Without this, the test clock would run a whole animation inside one frame.
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        try {
+            idle(1)
+            assertFalse(session.state.controlsVisible)
+            repeat(8) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+            assertTrue("The dock must fade, not vanish: ${deck.alpha}", deck.isShown && deck.alpha in .05f.. .95f)
+            // Mid-fade, a tap where the dock was reveals it and presses nothing.
+            tap(640f, 750f)
+        } finally {
+            ShadowChoreographer.setPaused(false)
+        }
+        assertTrue(session.state.controlsVisible)
+        assertEquals(1f, deck.alpha)
+        assertFalse(session.state.compact || deck.hasPanel)
+        idle(5_000)
+        layout()
+        assertFalse(deck.isShown)
+        snapshot("resting-handle")
+        tapLabel("唤醒控制栏")
+        assertTrue(deck.isShown)
+        idle(5_000)
+        layout()
+        tap(300f, 420f)
+        assertTrue(deck.isShown)
+        // The tap itself restarted the interval.
+        idle(4_900)
+        assertTrue(session.state.controlsVisible)
+        idle(100)
+        activity.get().onBackPressedDispatcher.onBackPressed()
+        assertTrue(session.state.controlsVisible)
+    }
+
+    @Test fun anOpenPanelHoldsTheDockAndEscapeStartsAFreshInterval() {
+        tapLabel("混音")
+        idle(60_000)
+        assertTrue(session.state.controlsVisible)
+        val decor = activity.get().window.decorView
+        decor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
+        decor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
+        assertFalse(window.descendants.filterIsInstance<ControlDeck>().single().hasPanel)
+        idle(4_999)
+        assertTrue(session.state.controlsVisible)
+        idle(1)
+        assertFalse(session.state.controlsVisible)
+    }
+
+    @Test fun pinningKeepsTheDockAgainstTimeAndStrayTapsButNotAgainstThePureButton() {
+        tapLabel("常驻控制栏")
+        assertTrue(control("常驻控制栏").isSelected)
+        idle(600_000)
+        tap(300f, 420f)
+        assertTrue(session.state.controlsVisible)
+        tapLabel("一键纯净")
+        assertFalse(session.state.controlsVisible || session.state.controlsResting)
+        assertTrue(window.descendants.none { it.isShown && it.contentDescription == "唤醒控制栏" })
+        tap(300f, 420f)
+        assertTrue(session.state.controlsVisible)
+        tapLabel("常驻控制栏")
+        idle(5_000)
+        assertFalse(session.state.controlsVisible)
+    }
+
+    @Test fun hoveringTheLowerEdgeWakesAndHoldsButThePureButtonIsNotUndoneByItsOwnPointer() {
+        idle(5_000)
+        hover(MotionEvent.ACTION_HOVER_ENTER, 640f, 300f)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 400f)
+        assertFalse(session.state.controlsVisible)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 760f)
+        assertTrue(session.state.controlsVisible)
+        idle(60_000)
+        assertTrue("A pointer on the dock holds it", session.state.controlsVisible)
+        hover(MotionEvent.ACTION_HOVER_EXIT, 640f, 760f)
+        tapLabel("一键纯净")
+        hover(MotionEvent.ACTION_HOVER_ENTER, 640f, 760f)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 642f, 760f)
+        assertFalse(session.state.controlsVisible)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 300f)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 760f)
+        assertTrue(session.state.controlsVisible)
+        // A side window is restored by a tap only, and comes back with its dock and a full interval.
+        session.toggleCompact()
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 300f)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 640f, 760f)
+        idle(60_000)
+        assertTrue(session.state.compact)
+        hover(MotionEvent.ACTION_HOVER_EXIT, 640f, 760f)
+        tap(640f, 400f)
+        assertFalse(session.state.compact)
+        idle(4_999)
+        assertTrue(session.state.controlsVisible)
+    }
+
+    @Test fun returningToTheForegroundShowsTheDockForAFullInterval() {
+        activity.pause()
+        elapsed += 3_600_000
+        activity.resume()
+        assertTrue(session.state.controlsVisible)
+        idle(5_000)
+        assertFalse(session.state.controlsVisible)
+    }
+
+    @Test fun presetButtonsSaveRenameApplyAndDeleteFromThePanel() {
+        tapLabel("混音")
+        control("应用预设 极光冥想").performClick()
+        layout()
+        assertEquals(Scene.AURORA, session.state.scene)
+        assertTrue(control("应用预设 极光冥想").isSelected)
+        assertFalse(control("删除预设").isEnabled)
+        snapshot("presets")
+        session.setLevel(Track.RAIN, .33f)
+        val name = control("预设名称") as EditText
+        name.setText("  海边\n ")
+        control("存为预设").performClick()
+        layout()
+        assertTrue(control("应用预设 海边").isSelected)
+        name.setText("夜航")
+        control("重命名预设").performClick()
+        layout()
+        session.applySoundPreset("rain-focus")
+        control("应用预设 夜航").performClick()
+        layout()
+        assertEquals(Scene.AURORA, session.state.scene)
+        assertEquals(.33f, session.state.levels[Track.RAIN])
+        control("删除预设").performClick()
+        layout()
+        assertTrue(session.state.customPresets.isEmpty())
+        assertTrue(window.descendants.none { it.contentDescription == "应用预设 夜航" })
+    }
+
+    @Test fun theBellRingsAtBothTurnsAndOneTapSilencesIt() {
+        session.showFocus(true)
+        session.setControlsPinned(true)
+        session.setDurations(1, 1)
+        fun finish() {
+            session.toggleFocus()
+            idle(60_000)
+        }
+        finish()
+        finish()
+        assertEquals(listOf(true, false), output.bells)
+        tapLabel("提示音")
+        assertFalse(session.state.focusChime)
+        assertEquals("已静音", control("提示音").stateDescription)
+        finish()
+        assertEquals(2, output.chimes)
+        tapLabel("提示音")
+        session.toggleMute()
+        finish()
+        assertEquals(2, output.chimes)
+        session.toggleMute()
+        finish()
+        assertEquals(3, output.chimes)
+    }
+
+    @Test fun collectedPhotosTurnWithoutFallingBackBetweenThem() {
+        val owner = activity.get()
+        val photos = listOf("one", "two", "three").map { Uri.parse("content://documents/$it.webp") }
+        for (photo in photos) {
+            shadowOf(owner.contentResolver).registerInputStreamSupplier(photo) {
+                owner.assets.open("scenery/alps_train.webp")
+            }
+            session.importMedia(Scene.PHOTO, photo)
+            session.toggleCollected()
+        }
+        layout()
+        tapLabel("场景")
+        val landscape = window.descendants.filterIsInstance<LandscapeView>().single()
+        assertTrue(landscape.scenery is LocalPhoto)
+        control("3 / 3 · three.webp")
+        snapshot("gallery")
+        tapLabel("下一张收藏")
+        assertEquals(photos[0], session.state.media?.uri)
+        assertTrue(landscape.scenery is LocalPhoto)
+        // The second file breaks. The next step passes over it.
+        shadowOf(owner.contentResolver).registerInputStreamSupplier(photos[1]) { "broken".byteInputStream() }
+        tapLabel("下一张收藏")
+        layout()
+        assertEquals(photos[2], session.state.media?.uri)
+        assertTrue(landscape.scenery is LocalPhoto)
+        tapLabel("轮播 5 分钟")
+        idle(300_000)
+        layout()
+        assertEquals(photos[0], session.state.media?.uri)
+        // Nothing readable is left: the built-in view returns, and the list survives.
+        for (photo in photos) shadowOf(owner.contentResolver)
+            .registerInputStreamSupplier(photo) { "broken".byteInputStream() }
+        tapLabel("上一张收藏")
+        repeat(3) { layout() }
+        assertEquals(Scene.TOKYO, session.state.scene)
+        assertFalse(landscape.scenery is LocalPhoto)
+        assertEquals(3, session.state.gallery.size)
     }
 
     @Test fun sleepFadeMatchesOutputAndWakeRestoresForegroundPlayback() {

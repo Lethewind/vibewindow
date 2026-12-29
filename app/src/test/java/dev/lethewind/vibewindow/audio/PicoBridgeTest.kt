@@ -174,14 +174,14 @@ class PicoBridgeTest {
         mixer().use { player ->
             mixer().use { other ->
                 for (focus in floatArrayOf(1f, .2f, 1f)) {
-                    repeat(4) {
+                    repeat(RAMP_FRAMES / BLOCK_FRAMES + 1) {
                         player.render(pcm, cabin, focus)
                         other.render(ref, cabin)
                     }
                     for (i in pcm.indices) assertEquals(ref[i] * focus, pcm[i], 1e-6f)
                 }
                 player.chime()
-                repeat(4) { player.render(pcm, silence) }
+                repeat(RAMP_FRAMES / BLOCK_FRAMES + 1) { player.render(pcm, silence) }
                 assertFalse(player.ringing)
                 assertArrayEquals(FloatArray(pcm.size), pcm, 0f)
             }

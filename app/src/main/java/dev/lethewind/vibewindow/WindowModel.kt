@@ -55,8 +55,21 @@ data class WindowState(
     val sleepMinutes: Int = 0,
     val sleepRemainingSeconds: Int = 0,
     val controlsVisible: Boolean = true,
-    val compact: Boolean = false
+    val compact: Boolean = false,
+    /** The dock stays until it is put away by hand. */
+    val controlsPinned: Boolean = false,
+    /** The dock went to rest by itself and left a slender handle behind. */
+    val controlsResting: Boolean = false,
+    val focusChime: Boolean = true,
+    val customPresets: List<SoundPreset> = emptyList(),
+    val presetId: String? = null,
+    val gallery: List<LocalMedia> = emptyList(),
+    val rotationMinutes: Int = 0
 ) {
+    val soundPresets: List<SoundPreset> get() = builtInPresets + customPresets
+    val soundPreset: SoundPreset? get() = soundPresets.firstOrNull { it.id == presetId }
+    /** Position of the current file among the collected ones, or -1. */
+    val galleryIndex: Int get() = media?.let { current -> gallery.indexOfFirst { it.uri == current.uri } } ?: -1
     val soundtrackGain: Float
         get() = if (scene == Scene.VIDEO && !soundtrackMuted) soundtrackLevel else 0f
 }
@@ -75,6 +88,14 @@ interface WindowActions {
     fun savePreset()
     fun loadPreset()
     fun resetMix()
+    fun saveSoundPreset(name: String)
+    fun applySoundPreset(id: String)
+    fun renameSoundPreset(id: String, name: String)
+    fun deleteSoundPreset(id: String)
+    fun toggleCollected()
+    /** One step through the collected files: 1 is the next, -1 the previous. */
+    fun stepGallery(direction: Int)
+    fun setRotation(minutes: Int)
     fun setRadio(url: String, enabled: Boolean)
     fun showClock(visible: Boolean)
     fun showFocus(visible: Boolean)
@@ -84,7 +105,9 @@ interface WindowActions {
     fun setDurations(workMinutes: Int, breakMinutes: Int)
     fun toggleFocus()
     fun resetFocus()
+    fun setFocusChime(enabled: Boolean)
     fun setSleep(minutes: Int)
     fun toggleControls()
+    fun setControlsPinned(pinned: Boolean)
     fun toggleCompact()
 }

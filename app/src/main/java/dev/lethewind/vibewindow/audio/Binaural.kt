@@ -26,6 +26,12 @@ internal class Binaural(azimuth: Int, elevation: Int, orbitSeconds: Int = 0) {
     private var sideStep = 0f
     private var backStep = 0f
 
+    fun clear() {
+        history.fill(0f)
+        lowLeft = 0f
+        lowRight = 0f
+    }
+
     private fun advance(frames: Int) {
         angle += rotation * frames
         if (angle >= 2 * PI) angle -= 2 * PI

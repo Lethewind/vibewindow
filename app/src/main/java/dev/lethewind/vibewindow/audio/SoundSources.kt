@@ -198,30 +198,71 @@ internal class ChordPad : SoundSource {
     }
 }
 
+/**
+ * Three small tubes hung around the listener. Struck a breath apart, each swells for ten
+ * milliseconds and fades within the second. The phases run on, so a second strike cannot click.
+ */
 internal class Chime {
-    private val fundamental = Oscillator(740f)
-    private val partial = Oscillator(1837f)
-    private var amplitude = 0f
+    private class Tube(hz: Float, val position: Binaural) {
+        private val fundamental = Oscillator(hz)
+        // The second mode of a free bar is inharmonic, and dies away with the square of the first.
+        private val partial = Oscillator(hz * 2.756f)
+        private var amplitude = 0f
+        private var pending = 0
+        private var swell = 0
+
+        fun strike(delay: Int) {
+            pending = delay + 1
+        }
+
+        fun silence() {
+            amplitude = 0f
+            pending = 0
+            swell = 0
+            position.clear()
+        }
+
+        fun next(): Float {
+            if (pending > 0 && --pending == 0) swell = SAMPLE_RATE / 100
+            if (swell > 0) {
+                swell--
+                amplitude += (0.13f - amplitude) * 0.012f
+            } else {
+                amplitude *= 0.99988f
+            }
+            return amplitude * (fundamental.next() + 2f * amplitude * partial.next())
+        }
+    }
+
+    private val tubes = arrayOf(
+        Tube(784f, Binaural(-38, 24)), Tube(659.3f, Binaural(34, 30)), Tube(523.3f, Binaural(-6, 38))
+    )
     private var remaining = 0
     val ringing: Boolean get() = remaining > 0
 
-    fun strike() {
-        remaining = SAMPLE_RATE * 2
+    fun strike(resting: Boolean) {
+        remaining = LENGTH
+        for (i in tubes.indices) {
+            tubes[i].strike((if (resting) i else tubes.lastIndex - i) * SPACING)
+        }
     }
 
     fun silence() {
-        amplitude = 0f
+        if (remaining == 0) return
         remaining = 0
+        for (tube in tubes) tube.silence()
     }
 
-    fun next(): Float {
-        if (remaining == 0) return 0f
-        if (remaining > SAMPLE_RATE * 2 - 240) {
-            amplitude += (0.16f - amplitude) * 0.02f
-        } else {
-            amplitude *= 0.99990f
+    fun addTo(stereo: FloatArray) {
+        for (i in stereo.indices step 2) {
+            if (remaining == 0) return
+            for (tube in tubes) tube.position.add(tube.next(), 1f, stereo, i)
+            if (--remaining == 0) for (tube in tubes) tube.silence()
         }
-        remaining--
-        return amplitude * (fundamental.next() + 1.8f * amplitude * partial.next())
+    }
+
+    private companion object {
+        const val LENGTH = SAMPLE_RATE * 2
+        const val SPACING = SAMPLE_RATE * 15 / 100
     }
 }

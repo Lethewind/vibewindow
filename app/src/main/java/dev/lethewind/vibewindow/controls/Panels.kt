@@ -3,6 +3,7 @@ package dev.lethewind.vibewindow.controls
 import android.content.Context
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.text.InputFilter
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
@@ -16,6 +17,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.core.view.doOnLayout
@@ -30,10 +32,12 @@ import dev.lethewind.vibewindow.PEARL
 import dev.lethewind.vibewindow.Placement
 import dev.lethewind.vibewindow.SILVER
 import dev.lethewind.vibewindow.Scene
+import dev.lethewind.vibewindow.SoundPreset
 import dev.lethewind.vibewindow.Track
 import dev.lethewind.vibewindow.WindowActions
 import dev.lethewind.vibewindow.WindowState
 import dev.lethewind.vibewindow.fade
+import dev.lethewind.vibewindow.rotationChoices
 import dev.lethewind.vibewindow.validRadioUri
 import java.util.Locale
 
@@ -61,6 +65,15 @@ internal class ScenePanel(context: Context, actions: WindowActions, backdrop: Ba
     }
     private val originalMute = DeckSwitch(context, "原声静音", actions::setSoundtrackMuted)
     private val originalLevel = Slider(context, "原声音量") { actions.setSoundtrackLevel(it / 100f) }
+    private val previous = button("上一张", "上一张收藏") { actions.stepGallery(-1) }
+    private val next = button("下一张", "下一张收藏") { actions.stepGallery(1) }
+    private val collect = button("收藏当前", "收藏当前文件") { actions.toggleCollected() }
+    private val rotation = rotationChoices.associateWith { minutes ->
+        val title = if (minutes == 0) "关闭" else "$minutes 分钟"
+        button(title, "轮播 $title") { actions.setRotation(minutes) }
+    }
+    private val steps: View
+    private val intervals: View
     private val automatic = button("自动", "自动时段") { actions.previewPeriod(null) }
     private val periods = DayPeriod.entries.associateWith { period ->
         button(period.title) { actions.previewPeriod(period) }
@@ -85,6 +98,8 @@ internal class ScenePanel(context: Context, actions: WindowActions, backdrop: Ba
         row(document, 8)
         row(originalMute, 6)
         row(originalLevel)
+        steps = choices(listOf(previous, collect, next), space = 6)
+        intervals = choices(rotation.values, space = 6, title = "轮播")
         row(daylight, 12)
         choices(listOf(automatic) + periods.values, space = 6)
         section("窗框")
@@ -94,8 +109,21 @@ internal class ScenePanel(context: Context, actions: WindowActions, backdrop: Ba
 
     override fun bind(state: WindowState) {
         scenes.forEach { (scene, button) -> button.isSelected = state.scene == scene }
-        document.text = state.media?.title
+        val collected = state.galleryIndex >= 0
+        document.text = listOfNotNull(
+            if (collected) "${state.galleryIndex + 1} / ${state.gallery.size}" else null,
+            state.media?.title?.ifBlank { null }
+        ).joinToString(" · ")
         document.isVisible = !document.text.isNullOrBlank()
+        steps.isVisible = state.media != null || state.gallery.isNotEmpty()
+        intervals.isVisible = state.gallery.isNotEmpty()
+        val others = state.gallery.size - if (collected) 1 else 0
+        previous.isEnabled = others > 0
+        next.isEnabled = others > 0
+        collect.isEnabled = state.media != null
+        collect.isSelected = collected
+        collect.text = if (collected) "移出收藏" else "收藏当前"
+        rotation.forEach { (minutes, button) -> button.isSelected = state.rotationMinutes == minutes }
         originalMute.isVisible = state.scene == Scene.VIDEO
         originalLevel.isVisible = state.scene == Scene.VIDEO
         originalMute.bind(state.soundtrackMuted)
@@ -143,6 +171,20 @@ private class FieldAndFaders(context: Context, private val field: View, private 
     }
 }
 
+private fun View.editor(description: String, prompt: String) = EditText(context).apply {
+    contentDescription = description
+    hint = prompt
+    setHintTextColor(PEARL.fade(.5f))
+    setTextColor(PEARL)
+    textSize = 14f
+    isSingleLine = true
+    isSaveEnabled = false
+    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    background = surface()
+    minHeight = dp(48)
+    setPadding(dp(12), 0, dp(12), 0)
+}
+
 internal class MixPanel(context: Context, private val actions: WindowActions, backdrop: Backdrop?, close: () -> Unit) :
     DeckPanel(context, "空间混音", backdrop, close) {
     private val mute = button("静音") { actions.toggleMute() }.apply {
@@ -160,21 +202,29 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
         visibility = GONE
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    private val url = EditText(context).apply {
-        contentDescription = "HTTPS 电台地址"
-        hint = "https://…"
-        setHintTextColor(PEARL.fade(.5f))
-        setTextColor(PEARL)
-        textSize = 14f
-        isSingleLine = true
+    private var presets = emptyList<SoundPreset>()
+    private var presetButtons = emptyMap<String, Button>()
+    private val presetGrid = Choices(context, emptyList())
+    private var chosen: SoundPreset? = null
+    private val presetField = editor("预设名称", "预设名称").apply {
+        inputType = InputType.TYPE_CLASS_TEXT
+        filters = arrayOf(InputFilter.LengthFilter(16))
+        imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    }
+    private val store = button("存为预设") { finishNaming { actions.saveSoundPreset(it) } }
+    private val rename = button("重命名", "重命名预设") {
+        chosen?.let { preset -> finishNaming { actions.renameSoundPreset(preset.id, it) } }
+    }
+    private val delete = button("删除", "删除预设") {
+        chosen?.let { preset ->
+            presetField.text.clear()
+            actions.deleteSoundPreset(preset.id)
+        }
+    }
+    private val url = editor("HTTPS 电台地址", "https://…").apply {
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-        isSaveEnabled = false
-        importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
-        background = surface()
-        minHeight = dp(48)
-        setPadding(dp(12), 0, dp(12), 0)
         doAfterTextChanged { addressError.visibility = GONE }
         setOnEditorActionListener { _, action, key ->
             if (action == EditorInfo.IME_ACTION_GO ||
@@ -197,6 +247,15 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
         val reset = button("重置", "重置混音") { actions.resetMix() }
         choices(listOf(save, load, reset), space = 8)
         row(coexist, 8)
+        section("声场预设")
+        row(presetGrid)
+        row(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(presetField, LayoutParams(0, WRAP_CONTENT, 1f))
+            for (action in listOf(store, rename, delete)) {
+                addView(action, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6) })
+            }
+        }, 6)
         section("网络电台 · HTTPS")
         row(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -204,6 +263,31 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
             addView(radio, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
         })
         row(addressError, 6)
+    }
+
+    private fun finishNaming(action: (String) -> Unit) {
+        windowInsetsController?.hide(WindowInsets.Type.ime())
+        presetField.clearFocus()
+        action(presetField.text.toString())
+    }
+
+    private fun bindPresets(state: WindowState) {
+        if (presets != state.soundPresets) {
+            presets = state.soundPresets
+            presetButtons = presets.associate { preset ->
+                preset.id to button(preset.name, "应用预设 ${preset.name}") { actions.applySoundPreset(preset.id) }
+            }
+            presetGrid.show(presetButtons.values)
+        }
+        presetButtons.forEach { (id, button) -> button.isSelected = id == state.presetId }
+        val preset = state.soundPreset
+        if (chosen != preset) {
+            chosen = preset
+            // The name of an own preset is ready to be edited or saved over.
+            if (preset != null && !presetField.hasFocus()) presetField.setText(if (preset.builtIn) "" else preset.name)
+        }
+        rename.isEnabled = preset?.builtIn == false
+        delete.isEnabled = rename.isEnabled
     }
 
     private fun startRadio() {
@@ -230,6 +314,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
             mute.stateDescription = if (state.muted) "已静音" else "有声"
         }
         load.isEnabled = state.hasPreset
+        bindPresets(state)
         // A clock tick or a focus move onto the switch must not replace an unsubmitted draft.
         if (state.radioUrl != appliedUrl) {
             if (!url.hasFocus() && url.text.toString() == appliedUrl) url.setText(state.radioUrl)
@@ -248,6 +333,7 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
     DeckPanel(context, "小组件", backdrop, close) {
     private val clock = DeckSwitch(context, "时钟组件", actions::showClock)
     private val focus = DeckSwitch(context, "专注组件", actions::showFocus)
+    private val chime = DeckSwitch(context, "专注提示音", actions::setFocusChime)
     private val positions = Placement.entries.associateWith { placement ->
         button(placement.title) { actions.setPlacement(placement) }
     }
@@ -263,7 +349,7 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
     }
 
     init {
-        choices(listOf(clock, focus))
+        choices(listOf(clock, focus, chime))
         choices(positions.values, space = 6, title = "排布")
         choices(listOf(hour12, hour24), space = 6, title = "时制")
         row(dimmer)
@@ -274,6 +360,7 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
     override fun bind(state: WindowState) {
         clock.bind(state.clockVisible)
         focus.bind(state.focusVisible)
+        chime.bind(state.focusChime)
         positions.forEach { (position, button) -> button.isSelected = state.placement == position }
         hour12.isSelected = !state.hour24
         hour24.isSelected = state.hour24

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.net.URI
 import java.time.LocalTime
+import java.util.UUID
 
 /** The same session follows the window into the mixed reality stage. It never owns an Activity. */
 internal class WindowSession(
@@ -52,6 +53,11 @@ internal class WindowSession(
         state.coexist -> gain * .32f
         else -> gain
     }
+    private val dock = DockIdle(now())
+    // Files that failed since the last explicit retry. The list itself keeps them.
+    private val unavailable = mutableSetOf<Uri>()
+    private var galleryDirection = 1
+    private var shownSince = now()
     private var host: Host? = null
     val playback = WindowPlayback(context.applicationContext, this)
 
@@ -60,6 +66,7 @@ internal class WindowSession(
         val previous = host
         host = target
         if (previous !== target) previous?.deactivate()
+        dock.restart(now())
         target.render()
     }
 
@@ -80,6 +87,7 @@ internal class WindowSession(
     fun tick() {
         val time = now()
         val ended = focus.tick(time)
+        rotateGallery(time)
         val remaining = timer.seconds(time)
         val volume = timer.gain(time)
         val local = localTime()
@@ -88,13 +96,16 @@ internal class WindowSession(
         val fraction = (time - transitionStart) / 1000f
         val light = transitionFrom?.blend(target, fraction) ?: target
         if (fraction >= 1f) transitionFrom = null
+        val rest = state.controlsVisible && !state.controlsPinned && !state.compact &&
+            volume > 0f && dock.due(time)
         if (state.focus == focus.state && state.sleepMinutes == timer.minutes &&
             state.sleepRemainingSeconds == remaining && gain == volume &&
-            state.period == period && light == ambience) return
+            state.period == period && light == ambience && !rest) return
         ambience = light
         gain = volume
         update(state.copy(period = period, focus = focus.state, sleepMinutes = timer.minutes,
-            sleepRemainingSeconds = remaining), persist = ended)
+            sleepRemainingSeconds = remaining, controlsVisible = state.controlsVisible && !rest,
+            controlsResting = state.controlsResting || rest), persist = ended)
         if (ended && !asleep) host?.intervalFinished()
     }
 
@@ -116,32 +127,80 @@ internal class WindowSession(
                 return@launch
             }
             if (media.temporary && asleep) setSleep(0)
+            unavailable -= uri
             switchTo(scene, requestPlayback = true, media = media)
         }
     }
 
     fun mediaFailed(uri: Uri) {
         if (state.media?.uri != uri) return
+        if (state.galleryIndex >= 0) {
+            unavailable += uri
+            if (advance(galleryDirection, requested = false)) {
+                host?.notifyUser("文件不可用，已切换到下一个收藏")
+                return
+            }
+        }
         switchTo(previousScene, requestPlayback = false)
         host?.notifyUser("文件不可用，已恢复风景窗")
     }
 
-    private fun switchTo(scene: Scene, requestPlayback: Boolean, media: LocalMedia? = null) {
+    /** The next collected file that can still be read, in either direction. */
+    private fun advance(direction: Int, requested: Boolean): Boolean {
+        val items = state.gallery
+        val index = state.galleryIndex
+        val start = if (index < 0 && direction < 0) 0 else index
+        val order = (1..items.size).map { items[(start + direction * it).mod(items.size)] }
+            .filter { it.uri != state.media?.uri && documents.retained(it.uri) }
+        var next = order.firstOrNull { it.uri !in unavailable }
+        if (next == null && requested) {
+            // Removable storage can return. An explicit step tries everything once more.
+            unavailable.clear()
+            next = order.firstOrNull()
+        }
+        if (next == null) return false
+        galleryDirection = direction
+        // Turning a page keeps the frame and the mix. Only the picture changes.
+        val turning = state.scene.local
+        switchTo(next.scene, requested, next, levels = if (turning) state.levels else defaults(next.scene),
+            presetId = state.presetId.takeIf { turning }, keepFrame = turning)
+        return true
+    }
+
+    private fun rotateGallery(time: Long) {
+        if (state.rotationMinutes == 0 || asleep || state.galleryIndex < 0 ||
+            time - shownSince < state.rotationMinutes * 60_000L) return
+        shownSince = time
+        advance(1, requested = false)
+    }
+
+    private fun switchTo(
+        scene: Scene,
+        requestPlayback: Boolean,
+        media: LocalMedia? = null,
+        base: WindowState = state,
+        levels: Map<Track, Float> = defaults(scene),
+        presetId: String? = null,
+        keepFrame: Boolean = false
+    ) {
+        shownSince = now()
         previousScene = backdrop
         val old = state.media
         // Keep a hand-picked frame on reselect/restart only. A new scene or document
         // always starts with its recommendation, including fallback after a decode error.
-        val sameScenery = state.scene == scene && old?.uri == media?.uri
-        update(state.copy(
+        val sameScenery = keepFrame || state.scene == scene && old?.uri == media?.uri
+        update(base.copy(
             scene = scene,
             media = media,
             soundtrackMuted = media?.temporary == true || state.soundtrackMuted,
-            levels = defaults(scene),
+            levels = levels,
+            presetId = presetId,
             hasPreset = store.preset(scene) != null,
             frame = if (sameScenery) state.frame else scene.defaultFrame
         ), requestPlayback = requestPlayback)
         val retained = media?.takeUnless { it.temporary }?.uri
-        if (old != null && !old.temporary && old.uri != retained) documents.release(old.uri)
+        if (old != null && !old.temporary && old.uri != retained &&
+            state.gallery.none { it.uri == old.uri }) documents.release(old.uri)
     }
 
     override fun selectFrame(frame: FrameStyle) = update(state.copy(frame = frame))
@@ -185,11 +244,94 @@ internal class WindowSession(
 
     override fun loadPreset() {
         val levels = store.preset(state.scene) ?: return
-        update(state.copy(levels = levels), persist = false, requestPlayback = true)
+        update(state.copy(levels = levels, presetId = null), persist = false, requestPlayback = true)
     }
 
-    override fun resetMix() =
-        update(state.copy(levels = defaults(state.scene)), persist = false, requestPlayback = true)
+    override fun resetMix() = update(state.copy(levels = defaults(state.scene), presetId = null),
+        persist = false, requestPlayback = true)
+
+    /** Saving under the name of an own preset replaces it. */
+    override fun saveSoundPreset(name: String) {
+        val own = state.customPresets
+        val title = presetName(name) ?: generateSequence(1) { it + 1 }.map { "我的声场 $it" }
+            .first { candidate -> state.soundPresets.none { it.name == candidate } }
+        if (builtInPresets.any { it.name == title }) {
+            host?.notifyUser("「$title」是内置预设，请换个名称")
+            return
+        }
+        val existing = own.firstOrNull { it.name == title }
+        if (existing == null && own.size >= MAX_PRESETS) {
+            host?.notifyUser("最多保存 $MAX_PRESETS 个预设，请先删除一个")
+            return
+        }
+        val preset = SoundPreset(existing?.id ?: UUID.randomUUID().toString(), title,
+            state.scene.takeUnless { it.local }, state.preview,
+            Track.entries.associateWith { state.levels[it] ?: 0f })
+        update(state.copy(
+            customPresets = if (existing == null) own + preset else own.map { if (it.id == preset.id) preset else it },
+            presetId = preset.id
+        ))
+        host?.notifyUser("已保存预设「$title」")
+    }
+
+    /** View, light and all six faders change in one step, so the engine hears a single crossfade. */
+    override fun applySoundPreset(id: String) {
+        val preset = state.soundPresets.firstOrNull { it.id == id } ?: return
+        selection?.cancel()
+        if (preset.period != state.preview) {
+            transitionFrom = ambience
+            transitionStart = now()
+        }
+        val base = state.copy(preview = preset.period, period = preset.period ?: DayPeriod.at(localTime()))
+        val scene = preset.scene
+        if (scene == null) update(base.copy(levels = preset.levels, presetId = id), requestPlayback = true)
+        else switchTo(scene, requestPlayback = true, base = base, levels = preset.levels, presetId = id)
+    }
+
+    override fun renameSoundPreset(id: String, name: String) {
+        val title = presetName(name)
+        if (title == null || state.customPresets.none { it.id == id }) return
+        if (state.soundPresets.any { it.name == title && it.id != id }) {
+            host?.notifyUser("已有同名预设「$title」")
+            return
+        }
+        update(state.copy(customPresets = state.customPresets.map { if (it.id == id) it.copy(name = title) else it }))
+    }
+
+    override fun deleteSoundPreset(id: String) {
+        if (state.customPresets.none { it.id == id }) return
+        update(state.copy(customPresets = state.customPresets.filterNot { it.id == id },
+            presetId = state.presetId.takeUnless { it == id }))
+    }
+
+    override fun toggleCollected() {
+        val media = state.media ?: return
+        val collected = state.galleryIndex >= 0
+        if (!collected && media.temporary) {
+            host?.notifyUser("分享来的视频只有临时权限，请用「本地视频」导入后再收藏")
+            return
+        }
+        if (!collected && state.gallery.size >= MAX_GALLERY) {
+            host?.notifyUser("最多收藏 $MAX_GALLERY 个文件")
+            return
+        }
+        shownSince = now()
+        // The current file keeps its grant until another view replaces it.
+        update(state.copy(gallery = if (collected) state.gallery.filterNot { it.uri == media.uri }
+            else state.gallery + media))
+    }
+
+    override fun stepGallery(direction: Int) {
+        if (state.gallery.isEmpty() || direction == 0) return
+        selection?.cancel()
+        if (!advance(if (direction > 0) 1 else -1, requested = true)) host?.notifyUser("没有其他可用的收藏")
+    }
+
+    override fun setRotation(minutes: Int) {
+        if (minutes !in rotationChoices) return
+        shownSince = now()
+        update(state.copy(rotationMinutes = minutes))
+    }
 
     override fun setRadio(url: String, enabled: Boolean) {
         val address = url.trim()
@@ -231,6 +373,8 @@ internal class WindowSession(
         update(state.copy(focus = focus.state))
     }
 
+    override fun setFocusChime(enabled: Boolean) = update(state.copy(focusChime = enabled))
+
     override fun setSleep(minutes: Int) {
         timer.set(minutes, now())
         tick()
@@ -238,12 +382,35 @@ internal class WindowSession(
 
     override fun toggleControls() {
         if (state.compact) toggleCompact()
-        else update(state.copy(controlsVisible = !state.controlsVisible), persist = false)
+        else {
+            val visible = !state.controlsVisible
+            if (visible) dock.touch(now()) else dock.dismissed()
+            update(state.copy(controlsVisible = visible, controlsResting = false), persist = false)
+        }
+    }
+
+    override fun setControlsPinned(pinned: Boolean) {
+        dock.touch(now())
+        update(state.copy(controlsPinned = pinned))
+    }
+
+    /** Any touch, key or resume postpones the rest. None of these three renders by itself. */
+    fun touchControls() = dock.touch(now())
+
+    fun holdControls(active: Boolean) = dock.hold(active, now())
+
+    fun controlsTimeout(millis: Long) {
+        dock.timeoutMs = millis
+    }
+
+    fun hoverControls(inside: Boolean) {
+        if (dock.hover(inside, now()) && !state.controlsVisible && !state.compact && !asleep) toggleControls()
     }
 
     override fun toggleCompact() {
         val compact = !state.compact
-        update(state.copy(compact = compact, controlsVisible = !compact), persist = false)
+        dock.touch(now())
+        update(state.copy(compact = compact, controlsVisible = !compact, controlsResting = false), persist = false)
         compactChanged(compact)
     }
 }

@@ -51,7 +51,13 @@ internal class WindowStore(context: Context) {
                 remainingSeconds = work * 60,
                 completed = prefs.getInt("completed", 0).coerceAtLeast(0)
             ),
-            hasPreset = preset(scene) != null
+            hasPreset = preset(scene) != null,
+            controlsPinned = prefs.getBoolean("controlsPinned", false),
+            focusChime = prefs.getBoolean("focusChime", true),
+            customPresets = decodePresets(prefs.getString("soundPresets", null)),
+            // A grant revoked while the app was closed never comes back by itself.
+            gallery = decodeGallery(prefs.getString("gallery", null)).filter { documents.retained(it.uri) },
+            rotationMinutes = prefs.getInt("rotation", 0).takeIf { it in rotationChoices } ?: 0
         )
     }
 
@@ -79,6 +85,11 @@ internal class WindowStore(context: Context) {
         putInt("work", state.focus.workMinutes)
         putInt("rest", state.focus.breakMinutes)
         putInt("completed", state.focus.completed)
+        putBoolean("controlsPinned", state.controlsPinned)
+        putBoolean("focusChime", state.focusChime)
+        putString("soundPresets", encodePresets(state.customPresets))
+        putString("gallery", encodeGallery(state.gallery))
+        putInt("rotation", state.rotationMinutes)
     }
 
     fun savePreset(scene: Scene, levels: Map<Track, Float>) = prefs.edit {

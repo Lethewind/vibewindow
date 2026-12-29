@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
@@ -18,6 +19,8 @@ import dev.lethewind.vibewindow.Glass
 import dev.lethewind.vibewindow.PEARL
 import dev.lethewind.vibewindow.SILVER
 import dev.lethewind.vibewindow.WindowActions
+import dev.lethewind.vibewindow.controls.Glyph
+import dev.lethewind.vibewindow.controls.LineIcon
 import dev.lethewind.vibewindow.controls.hoverRing
 import dev.lethewind.vibewindow.fade
 import java.util.Locale
@@ -28,6 +31,11 @@ import kotlin.math.sin
 internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Backdrop?) : FrameLayout(context) {
     private val toggle = button("开始", 0x33F5F5F7, PEARL) { actions.toggleFocus() }
     private val reset = button("重置", 0x12F5F5F7, PEARL.fade(.8f)) { actions.resetFocus() }
+    private var chime = true
+    private val bell = button("", 0x12F5F5F7, PEARL) { actions.setFocusChime(!chime) }.apply {
+        contentDescription = "提示音"
+        showBell()
+    }
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -59,6 +67,7 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
             background = if (value) disc else pane
             toggle.visibility = if (value) GONE else VISIBLE
             reset.visibility = toggle.visibility
+            bell.visibility = toggle.visibility
             requestLayout()
             invalidate()
         }
@@ -68,6 +77,21 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
         background = pane
         addView(toggle)
         addView(reset)
+        addView(bell)
+    }
+
+    private fun Button.showBell() {
+        val icon = LineIcon(if (chime) Glyph.BELL else Glyph.BELL_OFF)
+        val face = GradientDrawable().apply {
+            setColor(0x12F5F5F7)
+            cornerRadius = dp(24).toFloat()
+        }
+        val layers = LayerDrawable(arrayOf(face, icon)).apply {
+            setLayerGravity(1, Gravity.CENTER)
+            setLayerSize(1, dp(20), dp(20))
+        }
+        background = RippleDrawable(ColorStateList.valueOf(0x47FFFFFF), layers, null)
+        stateDescription = if (chime) "已开启" else "已静音"
     }
 
     private fun button(title: String, fill: Int, textColor: Int, action: () -> Unit) =
@@ -88,7 +112,11 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
             setOnClickListener { action() }
         }
 
-    fun bind(state: FocusState) {
+    fun bind(state: FocusState, chime: Boolean = true) {
+        if (this.chime != chime) {
+            this.chime = chime
+            bell.showBell()
+        }
         if (lastState == state) return
         if (lastState?.running != state.running) toggle.text = if (state.running) "暂停" else "开始"
         if (lastState?.completed != state.completed) {
@@ -113,7 +141,10 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
         if (bare) return
         val gap = minOf(dp(8), measuredWidth / 24, measuredHeight / 12)
         val rowHeight = minOf(dp(48), measuredHeight / 2)
-        val space = measuredWidth - gap * 3
+        // A narrow card keeps its two words. The widget panel has the same switch.
+        val side = if (measuredWidth < dp(200)) 0 else dp(48)
+        bell.measureExactly(side, if (side == 0) 0 else rowHeight)
+        val space = measuredWidth - gap * 3 - if (side == 0) 0 else side + gap
         val primaryWidth = space * 55 / 100
         toggle.measureExactly(primaryWidth, rowHeight)
         reset.measureExactly(space - primaryWidth, rowHeight)
@@ -121,10 +152,12 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         if (bare) return
-        val gap = (width - toggle.measuredWidth - reset.measuredWidth) / 3
+        val gap = (width - toggle.measuredWidth - reset.measuredWidth - bell.measuredWidth) /
+            if (bell.measuredWidth == 0) 3 else 4
         val y = height - gap - toggle.measuredHeight
         toggle.layout(gap, y, gap + toggle.measuredWidth, height - gap)
-        reset.layout(toggle.right + gap, y, width - gap, height - gap)
+        reset.layout(toggle.right + gap, y, toggle.right + gap + reset.measuredWidth, height - gap)
+        bell.layout(width - gap - bell.measuredWidth, y, width - gap, y + bell.measuredHeight)
     }
 
     override fun onDraw(canvas: Canvas) {

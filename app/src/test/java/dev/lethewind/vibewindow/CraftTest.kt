@@ -58,7 +58,7 @@ class CraftTest {
         override fun setMix(levels: Map<Track, Float>, master: Float, externalLofi: Boolean, soundtrack: Boolean) = Unit
         override fun setActive(active: Boolean, coexist: Boolean) = Unit
         override fun close() = Unit
-        override fun chime() = Unit
+        override fun chime(resting: Boolean) = Unit
     }
 
     @Before fun mount() {
@@ -396,7 +396,8 @@ class CraftTest {
         assertTrue(focus.descendants.none { it.isShown })
         session.toggleControls()
         layout()
-        assertEquals(2, focus.descendants.count { it.isShown })
+        // Start, reset and the bell.
+        assertEquals(3, focus.descendants.count { it.isShown })
     }
 
     @Test fun dimmedClockIsWarmerAndDarker() {

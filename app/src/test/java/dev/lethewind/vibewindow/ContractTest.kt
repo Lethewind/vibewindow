@@ -189,6 +189,9 @@ class ContractTest {
                     "setPlacement", "setHour24", "setClockBrightness",
                     "setDurations", "toggleFocus", "resetFocus",
                     "setSleep", "toggleControls", "toggleCompact",
+                    "setControlsPinned", "setFocusChime",
+                    "saveSoundPreset", "applySoundPreset", "renameSoundPreset", "deleteSoundPreset",
+                    "toggleCollected", "stepGallery", "setRotation",
                     "previewPeriod", "setCoexist", "setSoundtrackMuted", "setSoundtrackLevel"
                 )
             )

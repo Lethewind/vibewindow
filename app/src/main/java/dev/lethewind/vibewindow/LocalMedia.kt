@@ -14,6 +14,8 @@ import dev.lethewind.vibewindow.scenery.Scenery
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -45,7 +47,18 @@ data class LocalMedia private constructor(
     }
 }
 
-/** Only the selected document is retained. The provider owns the file and its location. */
+internal const val MAX_GALLERY = 40
+internal val rotationChoices = listOf(0, 1, 5, 15)
+
+internal fun encodeGallery(items: List<LocalMedia>): String = JSONArray().apply {
+    for (item in items) put(JSONObject().put("uri", item.uri.toString()).put("type", item.mime).put("title", item.title))
+}.toString()
+
+internal fun decodeGallery(raw: String?): List<LocalMedia> = decodeEach(raw) { item ->
+    LocalMedia.from(Uri.parse(item.getString("uri")), item.getString("type"), item.optString("title"))
+}.distinctBy { it.uri }.take(MAX_GALLERY)
+
+/** Only the selected and the collected documents are retained. The provider owns each file and its location. */
 internal class LocalDocuments(
     private val resolver: ContentResolver,
     private val io: CoroutineDispatcher = Dispatchers.IO

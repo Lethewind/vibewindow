@@ -45,6 +45,8 @@ class OutputLifecycleTest {
     @Implements(AudioTrack::class)
     class BufferedTrack : ShadowAudioTrack() {
         @Volatile var writableBlocks = 0
+        // The left channel of every accepted block.
+        val heard = java.util.Collections.synchronizedList(mutableListOf<Float>())
 
         @Implementation
         protected fun write(data: FloatArray, offset: Int, size: Int, mode: Int): Int {
@@ -52,6 +54,7 @@ class OutputLifecycleTest {
             check(mode == AudioTrack.WRITE_NON_BLOCKING)
             if (writableBlocks == 0) return 0
             writableBlocks--
+            for (i in offset until offset + size step 2) heard.add(data[i])
             return size
         }
     }
@@ -141,6 +144,50 @@ class OutputLifecycleTest {
         if (renderer != null) assertNotNull(currentRenderer())
     }
 
+    private fun pump(track: BufferedTrack, blocks: Int) {
+        track.writableBlocks = blocks
+        for (i in 1..400) {
+            if (track.writableBlocks == 0) return
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5))
+            drainWorker()
+        }
+        fail("The output stopped asking for data")
+    }
+
+    @Test fun stoppingPlaysTheRampToSilenceBeforeFocusIsReturned() {
+        sound.setMix(sceneMix(Scene.ALPS), 1f)
+        sound.setActive(true)
+        deliver()
+        val track = shadowOf(currentTrack()) as BufferedTrack
+        pump(track, 40)
+        val before = track.heard.size
+        assertNull(audio.lastAbandonedAudioFocusRequest)
+        track.writableBlocks = 100
+        sound.setActive(false)
+        deliver()
+        assertNotNull(audio.lastAbandonedAudioFocusRequest)
+        val tail = track.heard.drop(before)
+        assertTrue("Only ${tail.size} frames", tail.size in RAMP_FRAMES..RAMP_FRAMES + 40 * BLOCK_FRAMES)
+        assertTrue(tail.takeLast(RAMP_FRAMES).take(RAMP_FRAMES / 2).any { kotlin.math.abs(it) > .001f })
+        assertEquals(0f, tail.last(), 0f)
+        assertTrue(tail.takeLast(48).all { kotlin.math.abs(it) < .01f })
+    }
+
+    @Test fun aBellAloneOnlyBorrowsFocusAndContinuousSoundThenAsksForItsOwn() {
+        sound.setMix(emptyMap(), 1f)
+        sound.setActive(true)
+        deliver()
+        assertNull(audio.lastAudioFocusRequest)
+        sound.chime(resting = true)
+        deliver()
+        val bell = audio.lastAudioFocusRequest.audioFocusRequest
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, bell.focusGain)
+        sound.setMix(sceneMix(Scene.TOKYO), 1f)
+        deliver()
+        assertSame(bell, audio.lastAbandonedAudioFocusRequest)
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN, audio.lastAudioFocusRequest.audioFocusRequest.focusGain)
+    }
+
     @Test fun quickUnmuteDiscardsTheOldRoomWhileKeepingTrackAndFocus() {
         val levels = sceneMix(Scene.TOKYO)
         sound.setMix(levels, 1f)
@@ -154,8 +201,8 @@ class OutputLifecycleTest {
         val output = shadowOf(track) as BufferedTrack
         sound.setMix(levels, 0f)
         drainWorker()
-        // Accept the queued block and 25 ms fade, then stall the silent drain.
-        output.writableBlocks = 4
+        // Accept the queued block and the whole ramp, then stall the silent drain.
+        output.writableBlocks = RAMP_FRAMES / BLOCK_FRAMES + 1
         for (i in 1..100) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5))
             drainWorker()

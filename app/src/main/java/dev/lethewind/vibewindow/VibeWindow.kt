@@ -6,11 +6,15 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Path
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -51,7 +55,19 @@ internal class VibeWindow(
     private val overlay = FrameLayout(context)
     private val dimmer = View(context).apply { setBackgroundColor(Color.BLACK) }
     private val widgets = WidgetLayer(context, session, backdrop)
-    private val deck = ControlDeck(context, session, backdrop)
+    private val deck = ControlDeck(context, session, backdrop, session::holdControls)
+    /** What a resting dock leaves behind: a short line of light above a generous target. */
+    private val handle = View(context).apply {
+        val line = GradientDrawable().apply {
+            cornerRadius = dp(3).toFloat()
+            setColor(PEARL.fade(.55f))
+            setStroke(dp(1), Color.BLACK.fade(.18f))
+        }
+        background = InsetDrawable(line, dp(56), dp(30), dp(56), dp(12))
+        contentDescription = "唤醒控制栏"
+        isVisible = false
+        setOnClickListener { session.toggleControls() }
+    }
     private val shade = View(context).apply {
         setBackgroundColor(Color.BLACK)
         isVisible = false
@@ -68,7 +84,8 @@ internal class VibeWindow(
             background = Glass(this, backdrop, 24)
             foreground = hoverRing(24)
             isFocusable = true
-            setOnClickListener { action.perform() }
+            // It fades with the dock. A tap in that moment asks for the controls, not for the stage.
+            setOnClickListener { if (session.state.controlsVisible) action.perform() else session.toggleControls() }
         }
     }
     private var videoPane: VideoPane? = null
@@ -104,9 +121,11 @@ internal class VibeWindow(
         stageButton?.let { overlay.addView(it, LayoutParams(dp(112), dp(48), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
             .apply { topMargin = dp(28) }) }
         overlay.addView(deck)
+        overlay.addView(handle, LayoutParams(dp(160), dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         addView(shade)
         setOnClickListener {
-            if (!deck.dismissPanel()) session.toggleControls()
+            val locked = session.state.controlsPinned && session.state.controlsVisible
+            if (!deck.dismissPanel() && !locked) session.toggleControls()
         }
         render()
     }
@@ -175,6 +194,15 @@ internal class VibeWindow(
         if (active == visible) return
         active = visible
         if (visible) {
+            val access = context.getSystemService(AccessibilityManager::class.java)
+            session.controlsTimeout(when {
+                access == null -> DockIdle.TIMEOUT_MS
+                // A dock that leaves by itself would take the screen reader's place with it.
+                access.isTouchExplorationEnabled -> Long.MAX_VALUE
+                else -> access.getRecommendedTimeoutMillis(DockIdle.TIMEOUT_MS.toInt(),
+                    AccessibilityManager.FLAG_CONTENT_CONTROLS).toLong()
+            })
+            session.touchControls()
             session.tick()
             render()
             session.playback.resume(soundFactory)
@@ -205,7 +233,33 @@ internal class VibeWindow(
         event.keyCode == KeyEvent.KEYCODE_ESCAPE && active && !session.asleep &&
             deck.hasPanel && deck.dispatchKeyEvent(event)
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        session.touchControls()
+        return super.dispatchTouchEvent(event)
+    }
+
+    // A headset ray rests somewhere on the window all the time. Only the lower edge counts.
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        val inside = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT && event.y >= height - dp(WAKE_EDGE)
+        if (active) session.hoverControls(inside)
+        return super.dispatchHoverEvent(event)
+    }
+
+    private fun View.show(visible: Boolean, gently: Boolean) {
+        animate().cancel()
+        if (visible || !gently) {
+            isVisible = visible
+            alpha = 1f
+        } else {
+            animate().alpha(0f).setDuration(240L).withEndAction {
+                isVisible = false
+                alpha = 1f
+            }
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        session.touchControls()
         if (handleEscape(event)) return true
         val handles = event.keyCode == KeyEvent.KEYCODE_MENU || session.asleep ||
             (!session.state.controlsVisible && event.keyCode in revealKeys)
@@ -254,14 +308,19 @@ internal class VibeWindow(
             dimmer.alpha = 0.92f * (1f - state.brightness)
             backdrop.dim = dimmer.alpha
             if (!state.controlsVisible) deck.dismissPanel()
-            deck.isVisible = state.controlsVisible
-            if (previous?.controlsVisible == false && state.controlsVisible) deck.surfaceIn()
-            stageButton?.isVisible = state.controlsVisible
+            if (previous?.controlsVisible != state.controlsVisible) {
+                // Put away by hand it leaves at once. By itself it fades.
+                deck.show(state.controlsVisible, gently = state.controlsResting)
+                stageButton?.show(state.controlsVisible, gently = state.controlsResting)
+                if (previous != null && state.controlsVisible) deck.surfaceIn()
+            }
+            handle.isVisible = state.controlsResting && !state.controlsVisible
             deck.bind(state)
             widgets.isVisible = !state.compact
             widgets.bind(state)
             contentDescription = when {
                 state.compact -> "退出并排挂窗"
+                state.controlsVisible && state.controlsPinned -> "控制栏已常驻"
                 state.controlsVisible -> "隐藏控制栏"
                 else -> "显示控制栏"
             }
@@ -295,7 +354,8 @@ internal class VibeWindow(
     }
 
     private fun display(scene: Scene) {
-        if (!scene.local || landscape.scenery == null || landscape.scenery is LocalPhoto) {
+        // The last photograph stays up until the next one is decoded.
+        if (!scene.local || landscape.scenery == null || (landscape.scenery is LocalPhoto && scene != Scene.PHOTO)) {
             landscape.scenery = when (session.backdrop) {
                 Scene.TOKYO -> TokyoScenery(context.assets)
                 Scene.ALPS -> AlpsScenery(context.assets)
@@ -333,6 +393,7 @@ internal class VibeWindow(
     private data class KeyPress(val code: Int, val downTime: Long, val asleep: Boolean)
 
     private companion object {
+        const val WAKE_EDGE = 96
         val revealKeys = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE)
     }
 }

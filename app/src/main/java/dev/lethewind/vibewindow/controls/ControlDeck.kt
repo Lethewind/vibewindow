@@ -3,6 +3,7 @@ package dev.lethewind.vibewindow.controls
 import android.content.Context
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -23,7 +24,8 @@ import dev.lethewind.vibewindow.fade
 class ControlDeck internal constructor(
     context: Context,
     private val actions: WindowActions,
-    private val backdrop: Backdrop? = null
+    private val backdrop: Backdrop? = null,
+    private val panelChanged: (Boolean) -> Unit = {}
 ) : FrameLayout(context) {
     private var state = WindowState()
     private var panel: DeckPanel? = null
@@ -37,6 +39,7 @@ class ControlDeck internal constructor(
     private val dock = HorizontalScrollView(context)
     private val tabs = LinearLayout(context)
     private val sleep: Button
+    private val pin: Button
 
     init {
         // Only the painted surfaces consume touches. The rest belongs to the window below.
@@ -71,6 +74,9 @@ class ControlDeck internal constructor(
             dismissPanel()
             actions.toggleControls()
         }
+        pin = tab("常驻", Glyph.PIN, "常驻控制栏") {
+            actions.setControlsPinned(!state.controlsPinned)
+        }.apply { stateDescription = "自动隐藏" }
         tab("挂窗", Glyph.COMPACT, "并排挂窗") {
             dismissPanel()
             actions.toggleCompact()
@@ -96,7 +102,7 @@ class ControlDeck internal constructor(
         val dockHeight = maxOf(dp(if (compact) 60 else 64), dp(45) + sleep.lineHeight)
         val inset = dp(if (compact) 4 else 20)
         (dock.layoutParams as LayoutParams).apply {
-            width = minOf(available, dp(404))
+            width = minOf(available, dp(456))
             height = dockHeight
             bottomMargin = inset
         }
@@ -116,6 +122,10 @@ class ControlDeck internal constructor(
             sleep.isActivated = timed
             sleep.stateDescription = if (timed) "定时中" else "未开启"
         }
+        if (pin.isSelected != state.controlsPinned) {
+            pin.isSelected = state.controlsPinned
+            pin.stateDescription = if (state.controlsPinned) "已锁定" else "自动隐藏"
+        }
         panel?.bind(state)
     }
 
@@ -129,6 +139,7 @@ class ControlDeck internal constructor(
         button.isSelected = true
         next.bind(state)
         addView(next, LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        panelChanged(true)
         next.rise(10)
         if (!isInTouchMode) next.closeButton.requestFocus()
     }
@@ -152,11 +163,16 @@ class ControlDeck internal constructor(
         }
         removeView(current)
         panel = null
+        panelChanged(false)
         opener?.isSelected = false
         if (focus != null && !isInTouchMode) opener?.requestFocus()
         opener = null
         return true
     }
+
+    // While it fades out, the dock is already gone for a finger. The tap belongs to the window.
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        state.controlsVisible && super.dispatchTouchEvent(event)
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (panel != null) {

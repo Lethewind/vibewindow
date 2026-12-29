@@ -1,6 +1,7 @@
 package dev.lethewind.vibewindow.audio;
 
 import static dev.lethewind.vibewindow.audio.SoundscapeMixerKt.BLOCK_FRAMES;
+import static dev.lethewind.vibewindow.audio.SoundscapeMixerKt.RAMP_FRAMES;
 import static dev.lethewind.vibewindow.audio.SoundscapeMixerKt.SAMPLE_RATE;
 import static dev.lethewind.vibewindow.audio.SoundscapeMixerKt.limiterGain;
 import static dev.lethewind.vibewindow.audio.SoundscapeMixerKt.sceneMix;
@@ -23,6 +24,8 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 public class SoundscapeDspTest {
+    private static final int RAMP = RAMP_FRAMES / BLOCK_FRAMES;
+
     @Test
     public void sceneDefaultsCoverAllTracksAndRender() {
         // Rain, thunder, fire, rail, wind, Lo-Fi in WindowModel order.
@@ -60,7 +63,7 @@ public class SoundscapeDspTest {
         float[] expected = new float[BLOCK_FRAMES * 2];
         float[] actual = new float[expected.length];
         for (float gain : new float[] {1f, 0.2f, 1f}) {
-            for (int block = 0; block < 4; block++) {
+            for (int block = 0; block <= RAMP; block++) {
                 reference.render(expected, mix);
                 playback.render(actual, mix, gain);
                 if (block == 0 && gain < 1f) {
@@ -152,17 +155,17 @@ public class SoundscapeDspTest {
         var muted = new Mix(Map.of(Track.FIRE, 1f), 0f);
         float[] block = new float[BLOCK_FRAMES * 2];
         float[] expected = new float[block.length];
-        for (int n = 0; n < 8; n++) {
+        for (int n = 0; n <= 2 * RAMP; n++) {
             reference.render(expected, fire);
-            mixer.render(block, n < 4 ? both : fire);
+            mixer.render(block, n < RAMP ? both : fire);
         }
         assertArrayEquals(expected, block, 0f);
-        for (int n = 0; n < 4; n++) {
+        for (int n = 0; n <= RAMP; n++) {
             reference.render(expected, fire);
             mixer.render(block, muted);
             for (int i = 0; i < block.length; i++) {
                 int frame = n * BLOCK_FRAMES + i / 2 + 1;
-                float fade = Math.max(0f, 1f - frame / 1200f);
+                float fade = Math.max(0f, 1f - frame / (float) RAMP_FRAMES);
                 assertEquals(expected[i] * fade, block[i], 0.00002f);
             }
         }
@@ -174,8 +177,8 @@ public class SoundscapeDspTest {
         var mixer = new SoundscapeMixer();
         var fire = Map.of(Track.FIRE, 1f);
         float[] block = new float[BLOCK_FRAMES * 2];
-        for (int n = 0; n < 4; n++) mixer.render(block, new Mix(fire, 1f));
-        for (int n = 0; n < 4; n++) mixer.render(block, new Mix(fire, 0f));
+        for (int n = 0; n < RAMP; n++) mixer.render(block, new Mix(fire, 1f));
+        for (int n = 0; n < RAMP; n++) mixer.render(block, new Mix(fire, 0f));
 
         var wind = new Mix(Map.of(Track.WIND, 1f), 1f);
         mixer.render(block, wind);
@@ -188,21 +191,108 @@ public class SoundscapeDspTest {
         float[] block = new float[BLOCK_FRAMES * 2];
         var quiet = new Mix(Map.of(), 1f);
         mixer.chime();
-        for (int i = 0; i < 4; i++) mixer.render(block, quiet);
-        double attack = rms(block, 0);
-        assertTrue(attack > 0.04);
-        for (int i = 4; i < 100; i++) mixer.render(block, quiet);
+        double attack = 0;
+        for (int i = 0; i < 40; i++) {
+            mixer.render(block, quiet);
+            attack = Math.max(attack, rms(block, 0));
+        }
+        System.out.printf("Chime attack RMS %.5f%n", attack);
+        assertTrue(attack > 0.03 && attack < 0.12);
+        for (int i = 40; i < 130; i++) mixer.render(block, quiet);
         assertTrue(rms(block, 0) < 0.05 * attack);
-        for (int i = 100; i < 200; i++) mixer.render(block, quiet);
+        for (int i = 130; i < 200; i++) mixer.render(block, quiet);
         assertFalse(mixer.render(block, quiet));
         assertArrayEquals(new float[block.length], block, 0f);
 
         var muted = new Mix(Map.of(), 0f);
-        for (int i = 0; i < 4; i++) mixer.render(block, muted);
+        for (int i = 0; i < RAMP; i++) mixer.render(block, muted);
         mixer.chime();
         assertFalse(mixer.render(block, muted));
         assertFalse(mixer.render(block, quiet));
         assertArrayEquals(new float[block.length], block, 0f);
+    }
+
+    @Test
+    public void everySwitchCrossesOverWithinTheRampAndNeverJumps() {
+        assertTrue(RAMP_FRAMES >= SAMPLE_RATE * 15 / 100 && RAMP_FRAMES <= SAMPLE_RATE * 30 / 100);
+        // The pad is the smoothest voice, so any step in its gain would stand out.
+        var pad = new Mix(Map.of(Track.LOFI, 1f), 1f);
+        var off = new Mix(Map.of(Track.LOFI, 0f), 1f);
+        var muted = new Mix(Map.of(Track.LOFI, 1f), 0f);
+        float steady = largestStep(renderAll(pad, pad, pad));
+        for (Mix next : new Mix[] {off, muted}) {
+            float[] pcm = renderAll(pad, next, pad);
+            assertTrue(largestStep(pcm) <= 1.3f * steady);
+            int start = 2 * RAMP * BLOCK_FRAMES * 2;
+            // Still sounding half way through, and exactly silent at the end.
+            assertTrue(rms(Arrays.copyOfRange(pcm, start + RAMP_FRAMES - 960, start + RAMP_FRAMES), 0) > 0.001);
+            for (int i = start + 2 * RAMP_FRAMES; i < 2 * start; i++) assertEquals(0f, pcm[i], 0f);
+        }
+        // A scene change half way through a mute keeps the level where it was.
+        var mixer = new SoundscapeMixer();
+        float[] block = new float[BLOCK_FRAMES * 2];
+        for (int i = 0; i < 2 * RAMP; i++) mixer.render(block, pad);
+        for (int i = 0; i < RAMP / 2; i++) mixer.render(block, muted);
+        float last = block[block.length - 2];
+        mixer.render(block, pad);
+        assertTrue(abs(block[0] - last) <= 1.3f * steady);
+    }
+
+    @Test
+    public void chimesSwellSoftlyInSpaceAndTellTheTwoTurnsApart() {
+        float[] rest = bell(true);
+        float[] work = bell(false);
+        assertFalse(Arrays.equals(rest, work));
+        assertTrue(largestStep(rest) < 0.05f && largestStep(work) < 0.05f);
+        // The first tube hangs on the left, and its last echo belongs to the centre.
+        float[] first = Arrays.copyOfRange(rest, 2 * SAMPLE_RATE / 20, 2 * SAMPLE_RATE / 8);
+        assertTrue(rms(first, 0) > 1.1 * rms(first, 1));
+        for (float value : rest) assertTrue(abs(value) < 0.5f);
+        // Striking again while it rings must not cut the sounding tubes.
+        var mixer = new SoundscapeMixer();
+        float[] pcm = new float[BLOCK_FRAMES * 2 * 60];
+        float[] block = new float[BLOCK_FRAMES * 2];
+        var quiet = new Mix(Map.of(), 1f);
+        for (int i = 0; i < 60; i++) {
+            if (i == 0 || i == 30) mixer.chime(i == 0);
+            mixer.render(block, quiet);
+            System.arraycopy(block, 0, pcm, i * block.length, block.length);
+        }
+        assertTrue(largestStep(pcm) < 0.05f);
+    }
+
+    private static float[] bell(boolean resting) {
+        var mixer = new SoundscapeMixer();
+        mixer.chime(resting);
+        float[] block = new float[BLOCK_FRAMES * 2];
+        float[] pcm = new float[block.length * 200];
+        for (int i = 0; i < 200; i++) {
+            mixer.render(block, new Mix(Map.of(), 1f));
+            System.arraycopy(block, 0, pcm, i * block.length, block.length);
+        }
+        return pcm;
+    }
+
+    // Two ramps' worth of blocks for each mix in turn, through one engine.
+    private static float[] renderAll(Mix... mixes) {
+        var mixer = new SoundscapeMixer();
+        float[] block = new float[BLOCK_FRAMES * 2];
+        float[] pcm = new float[block.length * 2 * RAMP * mixes.length];
+        int at = 0;
+        for (Mix mix : mixes) {
+            for (int i = 0; i < 2 * RAMP; i++) {
+                mixer.render(block, mix);
+                System.arraycopy(block, 0, pcm, at, block.length);
+                at += block.length;
+            }
+        }
+        return pcm;
+    }
+
+    private static float largestStep(float[] pcm) {
+        float step = 0;
+        for (int i = 2; i < pcm.length; i++) step = Math.max(step, abs(pcm[i] - pcm[i - 2]));
+        return step;
     }
 
     @Test

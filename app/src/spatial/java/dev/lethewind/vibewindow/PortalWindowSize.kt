@@ -16,13 +16,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import com.pico.spatial.ui.platform.containers.WindowContainerScope
 import kotlinx.coroutines.delay
 
 internal class PortalWindowSize {
     data class Bounds(val min: DpSize, val max: DpSize)
 
-    private val normalBounds = Bounds(DpSize(720.dp, 480.dp), DpSize(Dp.Infinity, Dp.Infinity))
+    // The system derives the scale range of a window from these limits. An infinite one leaves it nothing
+    // to divide by, so the ceiling is finite and far beyond the room the system grants.
+    private val normalBounds = Bounds(DpSize(720.dp, 480.dp), DpSize(4096.dp, 4096.dp))
     private val compactBounds = Bounds(DpSize(360.dp, 260.dp), DpSize(600.dp, 480.dp))
     // Use the manifest default only if compact mode precedes the first normal layout.
     private var lastNormal = DpSize(1280.dp, 800.dp)
@@ -30,7 +33,7 @@ internal class PortalWindowSize {
 
     fun bounds(compact: Boolean): Bounds = when {
         compact -> compactBounds
-        restoring -> Bounds(lastNormal, lastNormal)
+        restoring -> Bounds(lastNormal, lastNormal).finiteOr(normalBounds)
         else -> normalBounds
     }
 
@@ -39,14 +42,16 @@ internal class PortalWindowSize {
     }
 
     fun onSizeChanged(compact: Boolean, size: IntSize, density: Density) {
-        if (compact) return
+        if (compact || !density.usable) return
         with(density) {
             val min = normalBounds.min
             if (size.width < min.width.roundToPx() || size.height < min.height.roundToPx()) return
             // A resize is asynchronous. Intermediate layouts can still have the old minimum.
             if (restoring && (size.width != lastNormal.width.roundToPx() ||
                     size.height != lastNormal.height.roundToPx())) return
-            lastNormal = DpSize(size.width.toDp(), size.height.toDp())
+            val measured = DpSize(size.width.toDp(), size.height.toDp())
+            if (!Bounds(measured, measured).valid) return
+            lastNormal = measured
             restoring = false
         }
     }
@@ -55,6 +60,20 @@ internal class PortalWindowSize {
         restoring = false
     }
 }
+
+private val Dp.usable get() = value.isFinite() && value > 0f
+
+// A container can be measured before its display is known, with a density of zero or NaN.
+private val Density.usable get() = density.isFinite() && density > 0f && fontScale.isFinite()
+
+/** Every limit is a positive finite number, and no minimum exceeds its maximum. */
+internal val PortalWindowSize.Bounds.valid: Boolean
+    get() = min.isSpecified && max.isSpecified &&
+        min.width.usable && min.height.usable && max.width.usable && max.height.usable &&
+        min.width <= max.width && min.height <= max.height
+
+/** The last gate before the SDK modifier: limits that make no sense are replaced as a whole. */
+internal fun PortalWindowSize.Bounds.finiteOr(fallback: PortalWindowSize.Bounds) = if (valid) this else fallback
 
 @Composable
 internal fun WindowContainerScope.portalWindowModifier(compact: Boolean): Modifier {

@@ -1,8 +1,13 @@
 package dev.lethewind.vibewindow
 
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PortalWindowSizeTest {
@@ -60,6 +65,44 @@ class PortalWindowSizeTest {
         window.enterCompact()
         window.onSizeChanged(true, IntSize(2560, 1600), density)
         assertEquals(original, window.bounds(false).constrain(IntSize(1200, 960)))
+    }
+
+    private fun assertFinite(bounds: PortalWindowSize.Bounds) {
+        for (limit in listOf(bounds.min.width, bounds.min.height, bounds.max.width, bounds.max.height)) {
+            assertTrue("$bounds", limit.value.isFinite() && limit.value > 0f)
+        }
+        assertTrue("$bounds", bounds.min.width <= bounds.max.width && bounds.min.height <= bounds.max.height)
+    }
+
+    @Test fun anUnknownDensityOrAHugeMeasurementNeverReachesTheModifier() {
+        val original = IntSize(1980, 1230)
+        window.onSizeChanged(false, original, density)
+        for (bad in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.MIN_VALUE)) {
+            for (size in listOf(original, IntSize.Zero, IntSize(-1, -1), IntSize(Int.MAX_VALUE, Int.MAX_VALUE))) {
+                window.onSizeChanged(false, size, Density(bad))
+                window.enterCompact()
+                window.onSizeChanged(false, size, Density(bad))
+                for (compact in listOf(true, false)) assertFinite(window.bounds(compact))
+                assertEquals("density $bad, size $size", original, window.bounds(false).constrain(IntSize(1200, 960)))
+                window.cancelRestore()
+                assertFinite(window.bounds(false))
+            }
+        }
+    }
+
+    @Test fun nonFiniteReversedOrEmptyLimitsAreReplacedAsAWhole() {
+        val normal = window.bounds(false)
+        assertTrue(normal.valid)
+        val good = DpSize(800.dp, 600.dp)
+        val broken = listOf(Dp(Float.NaN), Dp.Infinity, Dp(Float.NEGATIVE_INFINITY), 0.dp, (-4).dp)
+            .flatMap { listOf(DpSize(it, 600.dp), DpSize(800.dp, it)) } + DpSize.Unspecified
+        for (size in broken) {
+            assertEquals(normal, PortalWindowSize.Bounds(size, good).finiteOr(normal))
+            assertEquals(normal, PortalWindowSize.Bounds(good, size).finiteOr(normal))
+        }
+        assertFalse(PortalWindowSize.Bounds(DpSize(900.dp, 600.dp), good).valid)
+        val exact = PortalWindowSize.Bounds(good, good)
+        assertEquals(exact, exact.finiteOr(normal))
     }
 
     @Test fun unavailableTargetCanBeReleasedAndReplacedByANewMeasurement() {

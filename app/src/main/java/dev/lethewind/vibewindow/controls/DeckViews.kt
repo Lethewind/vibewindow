@@ -63,12 +63,17 @@ internal fun View.button(
 }
 
 // Reflow whole targets at the measured font size, keeping their identities and focus.
-private class Choices(context: Context, items: Collection<View>) : ViewGroup(context) {
+internal class Choices(context: Context, items: Collection<View>) : ViewGroup(context) {
     private val gap = dp(6)
     private var columns = 1
     private var cellHeight = 0
 
     init {
+        items.forEach { addView(it) }
+    }
+
+    fun show(items: Collection<View>) {
+        removeAllViews()
         items.forEach { addView(it) }
     }
 
@@ -303,17 +308,19 @@ internal abstract class DeckPanel(
         row(label(title, 13, SILVER).apply { setPadding(0, 0, 0, dp(6)) }, 12)
     }
 
-    protected fun choices(items: Collection<View>, space: Int = 0, title: String? = null) {
+    protected fun choices(items: Collection<View>, space: Int = 0, title: String? = null): View {
         val buttons = Choices(context, items)
         if (title == null) {
             row(buttons, space)
-            return
+            return buttons
         }
-        row(LinearLayout(context).apply {
+        val line = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(label(title, 14, SILVER).apply { setPadding(0, 0, dp(16), 0) }, WRAP_CONTENT, WRAP_CONTENT)
             addView(buttons, LayoutParams(0, WRAP_CONTENT, 1f))
-        }, space)
+        }
+        row(line, space)
+        return line
     }
 
     abstract fun bind(state: WindowState)

@@ -65,7 +65,7 @@ class WidgetLayer internal constructor(
             requestLayout()
         }
         if (state.clockVisible) clock.bind(state.hour24, state.clockBrightness, bare = !state.controlsVisible)
-        if (state.focusVisible) focus.bind(state.focus)
+        if (state.focusVisible) focus.bind(state.focus, state.focusChime)
         focus.bare = !state.controlsVisible
         clock.visibility = if (state.clockVisible) VISIBLE else GONE
         focus.visibility = if (state.focusVisible) VISIBLE else GONE
