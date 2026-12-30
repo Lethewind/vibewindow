@@ -13,6 +13,8 @@ import android.provider.OpenableColumns
 import dev.lethewind.vibewindow.scenery.Scenery
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +50,10 @@ data class LocalMedia private constructor(
 }
 
 internal const val MAX_GALLERY = 40
+
+// Memory follows the area. The side alone still allows a sharp panorama.
+internal const val MAX_PHOTO_SIDE = 4096
+internal const val MAX_PHOTO_PIXELS = 2560 * 1600
 internal val rotationChoices = listOf(0, 1, 5, 15)
 
 internal fun encodeGallery(items: List<LocalMedia>): String = JSONArray().apply {
@@ -61,8 +67,10 @@ internal fun decodeGallery(raw: String?): List<LocalMedia> = decodeEach(raw) { i
 /** Only the selected and the collected documents are retained. The provider owns each file and its location. */
 internal class LocalDocuments(
     private val resolver: ContentResolver,
-    private val io: CoroutineDispatcher = Dispatchers.IO
+    val io: CoroutineDispatcher = Dispatchers.IO
 ) {
+    // A running decode cannot be interrupted. Fast page turns wait here and most are cancelled in time.
+    private val decoding = Mutex()
     private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
 
     suspend fun inspect(uri: Uri, sharedVideoType: String? = null): LocalMedia? = withContext(io) {
@@ -96,19 +104,29 @@ internal class LocalDocuments(
         runCatching { resolver.releasePersistableUriPermission(uri, read) }
     }
 
-    suspend fun photo(uri: Uri): Scenery? = withContext(io) {
-        try {
+    /** Far cheaper than decoding the picture again. */
+    suspend fun readable(uri: Uri): Boolean = withContext(io) {
+        runCatching { resolver.openInputStream(uri)?.use { it.read() >= 0 } == true }.getOrDefault(false)
+    }
+
+    suspend fun photo(uri: Uri): Scenery? = decoding.withLock { withContext(io) { decode(uri) } }
+
+    private fun decode(uri: Uri): Scenery? {
+        return try {
             val image = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
                 // The oriented dimensions include EXIF rotation. Bound both panoramas and large square photos.
                 val w = info.size.width
                 val h = info.size.height
-                val scale = minOf(1.0, 4096.0 / maxOf(w, h), sqrt(8_294_400.0 / w / h))
+                val scale = minOf(1.0, MAX_PHOTO_SIDE.toDouble() / maxOf(w, h),
+                    sqrt(MAX_PHOTO_PIXELS.toDouble() / w / h))
                 decoder.setTargetSize((w * scale).roundToInt().coerceAtLeast(1),
                     (h * scale).roundToInt().coerceAtLeast(1))
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                // RGB_565 for opaque pictures. Transparent ones keep their alpha channel.
+                decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                 decoder.setOnPartialImageListener { false }
             }
-            LocalPhoto(image)
+            LocalPhoto(image, uri)
         } catch (_: Exception) {
             null
         } catch (_: OutOfMemoryError) {
@@ -118,8 +136,8 @@ internal class LocalDocuments(
 }
 
 /** A gentle, periodic camera move with zero velocity at both ends of the loop. */
-internal class LocalPhoto(private val photo: Bitmap) : Scenery {
-    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+internal class LocalPhoto(internal val photo: Bitmap, val uri: Uri? = null) : Scenery {
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val target = RectF()
 
     override fun draw(canvas: Canvas, width: Int, height: Int, time: Float) {

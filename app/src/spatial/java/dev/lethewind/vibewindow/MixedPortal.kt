@@ -77,7 +77,7 @@ internal fun SpatialAppScope.portalWindows(
         val exit = remember(owner) { StageAction(inPortal = true, owner = owner, perform = transition::exit) }
         if (owner != null) BackHandler(onBack = transition::exit)
         when (transition.phase) {
-            PortalTransition.Phase.PANEL -> PortalPanel(playback::pushPose, onFailure = {
+            PortalTransition.Phase.PANEL -> PortalPanel(playback::pushPose, onPlace = playback::placeWindow, onFailure = {
                 if (transition.panelFailed()) {
                     Toast.makeText(context, "透视面板暂不可用", Toast.LENGTH_SHORT).show()
                 }
@@ -135,12 +135,14 @@ private val Entity.transform get() = checkNotNull(components[TransformComponent:
 @Composable
 private fun PortalPanel(
     onPose: (ByteBuffer) -> Unit,
+    onPlace: (Float, Float, Float) -> Unit,
     onFailure: () -> Unit,
     window: @Composable () -> Unit
 ) {
     val root = remember { Entity() }
     val camera = remember { Entity() }
     val anchor = remember { Entity() }
+    var panelEntity by remember { mutableStateOf<Entity?>(null) }
     var placed by remember { mutableStateOf(false) }
     DisposableEffect(root) {
         onDispose { if (root.valid) root.destroy() }
@@ -165,6 +167,7 @@ private fun PortalPanel(
                 root.addChild(anchor)
                 anchor.transform.position = Vector3(0f, 1.5f, 0f)
                 anchor.addChild(panel)
+                panelEntity = panel
                 panel.transform.position = Vector3(0f, 0f, -1.85f)
                 content.addEntity(root)
                 placed = true
@@ -193,6 +196,10 @@ private fun PortalPanel(
                     if (!camera.enabledInHierarchy) continue
                     // Both entities are direct children of the same world root.
                     val fixed = anchor.transform
+                    // The panel is a child of the anchor, so this is already anchor-relative.
+                    panelEntity?.takeIf { it.valid }?.transform?.position?.let {
+                        onPlace(it.x, it.y, it.z)
+                    }
                     pose.publish(
                         System.nanoTime(), root.convertPositionFrom(Vector3.ZERO, camera),
                         camera.convertRotationTo(identity, root), fixed.position, fixed.quaternion
@@ -205,6 +212,7 @@ private fun PortalPanel(
             }
         } finally {
             pose.recenter(System.nanoTime())
+            onPlace(0f, 0f, -1f) // back to the default direction with the flat window
         }
     }
 }

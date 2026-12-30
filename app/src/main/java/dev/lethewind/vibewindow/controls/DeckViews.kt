@@ -26,6 +26,9 @@ import dev.lethewind.vibewindow.fade
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+/** The smallest side of anything a controller ray has to hit, in dp. */
+internal const val TARGET = 56
+
 internal fun View.label(title: String, size: Int = 14, color: Int = PEARL) = TextView(context).apply {
     text = title
     textSize = size.toFloat()
@@ -54,9 +57,9 @@ internal fun View.button(
     setTextColor(ink)
     includeFontPadding = false
     gravity = Gravity.CENTER
-    minWidth = dp(48)
-    minHeight = dp(48)
-    setPadding(dp(8), dp(6), dp(8), dp(6))
+    minWidth = dp(TARGET)
+    minHeight = dp(TARGET)
+    setPadding(dp(10), dp(6), dp(10), dp(6))
     background = surface(quiet)
     isFocusable = true
     setOnClickListener { click(this) }
@@ -125,7 +128,7 @@ internal class DeckSwitch(
         textSize = 14f
         setTextColor(ink)
         switchPadding = dp(12)
-        minHeight = dp(48)
+        minHeight = dp(TARGET)
         setPadding(dp(12), 0, dp(12), 0)
         background = surface()
         thumbTintList = ColorStateList(
@@ -214,7 +217,7 @@ internal class Slider(
         val barWidth = if (stacked) width else inline
         bar.measure(
             MeasureSpec.makeMeasureSpec(barWidth, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(dp(48), MeasureSpec.EXACTLY)
+            MeasureSpec.makeMeasureSpec(dp(TARGET), MeasureSpec.EXACTLY)
         )
         val labels = maxOf(caption.measuredHeight, amount.measuredHeight)
         setMeasuredDimension(width, if (stacked) labels + bar.measuredHeight else maxOf(labels, bar.measuredHeight))
@@ -266,17 +269,17 @@ internal abstract class DeckPanel(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         accessibilityPaneTitle = title
         header.gravity = Gravity.CENTER_VERTICAL
-        header.setPadding(dp(24), dp(10), dp(12), dp(4))
+        header.setPadding(dp(24), dp(8), dp(12), dp(2))
         header.addView(label(title, 18).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             isAccessibilityHeading = true
             maxLines = 1
             setAutoSizeTextTypeUniformWithConfiguration(12, 18, 1, TypedValue.COMPLEX_UNIT_SP)
-        }, LayoutParams(0, dp(48), 1f))
+        }, LayoutParams(0, dp(TARGET), 1f))
         val cross = LineIcon(Glyph.CLOSE).apply { setBounds(0, 0, dp(22), dp(22)) }
         closeButton.setCompoundDrawables(null, cross, null, null)
-        closeButton.setPadding(0, dp(13), 0, dp(13))
-        header.addView(closeButton, dp(48), dp(48))
+        closeButton.setPadding(0, dp(17), 0, dp(17))
+        header.addView(closeButton, dp(TARGET), dp(TARGET))
         addView(header, MATCH_PARENT, WRAP_CONTENT)
 
         body.orientation = VERTICAL

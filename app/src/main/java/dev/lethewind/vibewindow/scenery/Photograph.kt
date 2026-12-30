@@ -19,20 +19,21 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** Decoded once and shared while a window hands over to the mixed stage. UI thread only. */
+/** Decoded once and shared while a window hands over to the mixed stage. Any thread. */
 private object Darkroom {
-    private var name = ""
-    private var held = SoftReference<Bitmap>(null)
+    private class Print(val name: String, bitmap: Bitmap) : SoftReference<Bitmap>(bitmap)
+    @Volatile private var held: Print? = null
+
+    fun held(file: String): Bitmap? = held?.takeIf { it.name == file }?.get()
 
     fun develop(assets: AssetManager, file: String): Bitmap {
-        held.get()?.takeIf { name == file }?.let { return it }
+        held(file)?.let { return it }
         val options = BitmapFactory.Options().apply { inScaled = false }
         val photo = assets.open("scenery/$file.webp").use { BitmapFactory.decodeStream(it, null, options) }
         return checkNotNull(photo) { "Unreadable photograph $file" }.also {
             // Small windows minify the picture. Without mipmaps its fine grain would crawl.
             it.setHasMipMap(true)
-            name = file
-            held = SoftReference(it)
+            held = Print(file, it)
         }
     }
 }
@@ -42,7 +43,16 @@ private object Darkroom {
  * picture's own 1344 x 756 grid, so they stay attached to it at any size and proportion.
  */
 internal abstract class Photograph(private val assets: AssetManager, private val file: String) : Scenery {
-    protected val photo: Bitmap by lazy(LazyThreadSafetyMode.NONE) { Darkroom.develop(assets, file) }
+    @Volatile private var plate: Bitmap? = Darkroom.held(file)
+    protected val photo: Bitmap by lazy(LazyThreadSafetyMode.NONE) { plate ?: Darkroom.develop(assets, file) }
+
+    val developed get() = plate != null
+
+    /** Decodes ahead of the first draw, away from the UI thread. */
+    fun develop() {
+        if (plate == null) plate = Darkroom.develop(assets, file)
+    }
+
     private val area = RectF(0f, 0f, WIDTH, HEIGHT)
     private val print = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 

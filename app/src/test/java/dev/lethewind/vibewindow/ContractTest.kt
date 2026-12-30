@@ -186,11 +186,12 @@ class ContractTest {
                     "savePreset", "loadPreset", "resetMix",
                     "setRadio",
                     "showClock", "showFocus",
-                    "setPlacement", "setHour24", "setClockBrightness",
-                    "setDurations", "toggleFocus", "resetFocus",
-                    "setSleep", "toggleControls", "toggleCompact",
+                    "setPlacement", "setHour24", "setClockDate", "setClockBrightness",
+                    "setDurations", "toggleFocus", "resetFocus", "clearFocusDay",
+                    "setSleep", "extendSleep", "toggleControls", "toggleCompact",
                     "setControlsPinned", "setFocusChime",
                     "saveSoundPreset", "applySoundPreset", "renameSoundPreset", "deleteSoundPreset",
+                    "restoreBuiltInPresets",
                     "toggleCollected", "stepGallery", "setRotation",
                     "previewPeriod", "setCoexist", "setSoundtrackMuted", "setSoundtrackLevel"
                 )
@@ -237,7 +238,7 @@ class ContractTest {
         val bank = Files.readAllBytes(main.resolve("assets/tables.bin"))
         assertEquals(5_488_640, bank.size)
         for (abi in listOf("arm64-v8a", "x86_64")) {
-            val library = Files.readAllBytes(main.resolve("jniLibs/$abi/libpico.so"))
+            val library = Files.readAllBytes(Paths.get(checkNotNull(System.getProperty("pico.nativeLibs")), abi, "libpico.so"))
             val embedded = (0..library.size - bank.size).any { start ->
                 library[start] == bank[0] &&
                     java.util.Arrays.equals(library, start, start + bank.size, bank, 0, bank.size)

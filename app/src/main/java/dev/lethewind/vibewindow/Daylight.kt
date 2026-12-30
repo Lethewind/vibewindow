@@ -61,14 +61,21 @@ private val profiles = mapOf(
 
 internal val DayPeriod.ambience: Ambience get() = profiles.getValue(this)
 
-/** The label changes on the hour. The light and all six tracks ease across the same half hour. */
+private const val DAY_SECONDS = 24 * 3600.0
+private const val HALF_WINDOW = 15 * 60.0
+
+/**
+ * The label changes on the hour. The light and all six tracks ease across the same half hour.
+ * Distances are taken around the clock, so a window may also reach across midnight.
+ */
 internal fun daylight(time: LocalTime): Ambience {
-    val halfWindow = 15 * 60
-    for (period in DayPeriod.entries) {
-        val delta = time.toSecondOfDay() - period.startHour * 3600
-        if (abs(delta) <= halfWindow) {
-            val previous = DayPeriod.at(LocalTime.of(period.startHour - 1, 0))
-            return previous.ambience.blend(period.ambience, (delta + halfWindow) / (2f * halfWindow))
+    val now = time.toNanoOfDay() / 1e9
+    val periods = DayPeriod.entries
+    for (period in periods) {
+        val delta = (now - period.startHour * 3600 + DAY_SECONDS / 2).mod(DAY_SECONDS) - DAY_SECONDS / 2
+        if (abs(delta) <= HALF_WINDOW) {
+            val previous = periods[(period.ordinal - 1).mod(periods.size)]
+            return previous.ambience.blend(period.ambience, ((delta + HALF_WINDOW) / (2 * HALF_WINDOW)).toFloat())
         }
     }
     return DayPeriod.at(time).ambience

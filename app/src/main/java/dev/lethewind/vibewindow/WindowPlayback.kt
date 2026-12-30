@@ -59,7 +59,7 @@ internal class WindowPlayback(private val app: Context, private val session: Win
         visible = false
         if (handingOff) {
             // The old View's tick is gone. Keep the sleep deadline and final fade running.
-            if (session.state.sleepMinutes > 0) main.post(fade)
+            if (session.state.sleepMinutes > 0 || session.gain < 1f) main.post(fade)
         } else release()
     }
 
@@ -68,6 +68,7 @@ internal class WindowPlayback(private val app: Context, private val session: Win
         val state = session.state
         val awake = !session.asleep
         levels = session.ambience.mix(state.levels)
+        output.setNative(state.spatialAudio)
         output.setMix(levels, session.masterGain, state.radioOn, state.soundtrackGain > 0f)
         // Reattaching a host must neither restart a playing track nor reclaim lost focus.
         val policyChanged = coexist != state.coexist
@@ -85,6 +86,10 @@ internal class WindowPlayback(private val app: Context, private val session: Win
     fun chime() {
         val state = session.state
         if (playing && !state.muted && state.focusChime) audio?.chime(state.focus.resting)
+    }
+
+    fun placeWindow(x: Float, y: Float, z: Float) {
+        audio?.placeWindow(x, y, z)
     }
 
     fun pushPose(pose: ByteBuffer) {

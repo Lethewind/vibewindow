@@ -63,6 +63,16 @@ public final class PicoBridge implements AutoCloseable {
         return nativeLatencyFrames(engine());
     }
 
+    /** Any thread while the bridge is open; ramps in over the next block. */
+    public boolean setWet(float wet) {
+        return nativeSetWet(engine(), wet);
+    }
+
+    /** Off by default. Keeps both ears below full scale with one shared gain. */
+    public void setLimiter(boolean enabled) {
+        nativeSetLimiter(engine(), enabled);
+    }
+
     public void clear() {
         nativeClear(engine());
     }
@@ -91,6 +101,8 @@ public final class PicoBridge implements AutoCloseable {
     private static native long nativeCreate(int route, int count, float wet);
     private static native void nativeDestroy(long handle);
     private static native void nativeClear(long handle);
+    private static native void nativeSetLimiter(long handle, boolean enabled);
+    private static native boolean nativeSetWet(long handle, float wet);
     private static native int nativeLatencyFrames(long handle);
     private static native boolean nativePushPose(long handle, ByteBuffer pose, int offset);
     private static native boolean nativeSamplePose(long handle, long timeNs, ByteBuffer result, int offset);

@@ -6,6 +6,8 @@ import dev.lethewind.vibewindow.BuildConfig
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.cos
+import kotlin.math.sin
 import java.security.MessageDigest
 
 private const val TAG = "PicoAcoustics"
@@ -56,10 +58,42 @@ internal class PicoRenderer private constructor(
     var nativeBlocks = 0L
         private set
     val remainingFrames get() = stereo.remaining() / 2
-    private val bridge = create(route.id, count, 0.2f)
+    private val bridge = create(route.id, count, ROOM_WET)
     val latencyFrames get() = bridge.latencyFrames()
 
     fun pushPose(pose: ByteBuffer) = bridge.pushPose(pose)
+    /** Turn of the whole sound field, radians, positive to the right. */
+    var yaw = 0f
+    /** Set by the audio loop when a block fails; logged by whoever closes the renderer. */
+    var failure: Throwable? = null
+
+    fun reportAndClose() {
+        failure?.let { fallback(route, "embedded_verified", it) }
+        close()
+    }
+
+    /** Joining a playing stream: the room starts silent and its send fades in. */
+    fun joinMidStream() {
+        bridge.setWet(0f)
+        bridge.clear()
+        bridge.setWet(ROOM_WET)
+    }
+    /** Ramp the room out while this renderer is being crossfaded away. */
+    fun fadeRoom() {
+        bridge.setWet(0f)
+    }
+
+    private fun turn() {
+        if (yaw == 0f) return
+        val c = cos(yaw)
+        val s = sin(yaw)
+        for (i in 0 until positions.capacity() step 4) {
+            val x = positions.get(i)
+            val z = positions.get(i + 2)
+            positions.put(i, x * c - z * s)
+            positions.put(i + 2, x * s + z * c)
+        }
+    }
 
     // Pull 4, 4, 4, 3 native blocks. Carry 32, 64, 96, 0 frames in the same
     // direct buffer. A focus ramp or chime still applies at the exact output sample.
@@ -74,6 +108,7 @@ internal class PicoRenderer private constructor(
                 for (voice in voices) {
                     if (voice.writeMono(positions, planar, mix[voice.track])) audible = true
                 }
+                turn()
                 val endNs = startNs + (offset / 2 + PicoBridge.BLOCK) * 1_000_000_000L / SAMPLE_RATE
                 check(bridge.render(endNs, sources, input, output))
                 nativeBlocks++
@@ -96,6 +131,8 @@ internal class PicoRenderer private constructor(
     }
 
     companion object {
+        private const val ROOM_WET = 0.2f
+
         fun open(
             assets: AssetManager,
             count: Int,

@@ -19,14 +19,22 @@ def preparePlatforms = tasks.register('prepareRobolectricPlatforms', Sync) {
 android {
     namespace 'dev.lethewind.vibewindow'
     compileSdk 37
+    ndkVersion '29.0.14206865'
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/pico/CMakeLists.txt'
+            version '3.18.4'
+        }
+    }
     buildToolsVersion '37.0.0'
 
     defaultConfig {
         applicationId 'dev.lethewind.vibewindow'
         minSdk 35
         targetSdk 35
-        versionCode 6
-        versionName '1.4.0'
+        versionCode 9
+        versionName '1.4.3'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
         buildConfigField 'String', 'PICO_ROUTE', '"' + picoRoute + '"'
     }
 
@@ -34,7 +42,6 @@ android {
     productFlavors {
         spatial {
             dimension 'mode'
-            ndk { abiFilters 'arm64-v8a' }
         }
         compat3d {
             dimension 'mode'
@@ -61,13 +68,19 @@ android {
         unitTests.all {
             maxHeapSize = '2g'
             // The host JVM needs a Linux build, separate from the Android ABIs.
-            def hostLibrary = providers.systemProperty('pico.hostLibrary').orNull
-            if (hostLibrary) {
-                def library = file(hostLibrary)
-                inputs.file(library)
-                systemProperty 'java.library.path', library.parent
-                systemProperty 'pico.hostLibrary', library.absolutePath
-            }
+            def override = providers.systemProperty('pico.hostLibrary').orNull
+            def library = override ? file(override) : layout.buildDirectory.file('pico-host/libpico.so').get().asFile
+            if (!override) dependsOn('buildPicoHost')
+            inputs.files(library)
+            systemProperty 'java.library.path', library.parent
+            systemProperty 'pico.hostLibrary', library.absolutePath
+            // The stripped libraries exactly as they are packaged, for the table contract.
+            def variant = name.replace('test', '').replace('UnitTest', '')
+            def strip = "strip${variant}DebugSymbols"
+            dependsOn(strip)
+            systemProperty 'pico.nativeLibs', layout.buildDirectory.dir(
+                "intermediates/stripped_native_libs/${variant[0].toLowerCase()}${variant.substring(1)}/${strip}/out/lib"
+            ).get().asFile.absolutePath
             def screenshots = layout.buildDirectory.dir("visual-checks/${name}")
             outputs.dir(screenshots)
             systemProperty 'vibe.visualDir', screenshots.get().asFile.absolutePath
@@ -89,6 +102,21 @@ android {
                        '/META-INF/LGPL2.1', '/LICENSE*', '/NOTICE*']
         }
     }
+}
+
+// Unit tests load a Linux build of the very same native sources, so JNI cases never skip.
+def picoHostDir = layout.buildDirectory.dir('pico-host')
+def picoLlvm = { "${androidComponents.sdkComponents.ndkDirectory.get().asFile}/toolchains/llvm/prebuilt/linux-x86_64/bin" }
+def configurePicoHost = tasks.register('configurePicoHost', Exec) {
+    def out = picoHostDir.get().asFile
+    environment 'JAVA_HOME', System.getProperty('java.home')
+    commandLine 'cmake', '-S', file('src/main/cpp/pico'), '-B', out, '-G', 'Ninja',
+        "-DCMAKE_CXX_COMPILER=${picoLlvm()}/clang++", "-DCMAKE_ASM_COMPILER=${picoLlvm()}/clang",
+        "-DPICO_TABLES=${file('src/main/assets/tables.bin')}"
+}
+def buildPicoHost = tasks.register('buildPicoHost', Exec) {
+    dependsOn configurePicoHost
+    commandLine 'cmake', '--build', picoHostDir.get().asFile
 }
 
 tasks.register('lintDebug') {

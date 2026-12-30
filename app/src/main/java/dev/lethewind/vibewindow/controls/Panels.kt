@@ -27,11 +27,13 @@ import dev.lethewind.vibewindow.Backdrop
 import dev.lethewind.vibewindow.CHAMPAGNE
 import dev.lethewind.vibewindow.DayPeriod
 import dev.lethewind.vibewindow.FocusState
+import dev.lethewind.vibewindow.FocusTimer
 import dev.lethewind.vibewindow.FrameStyle
 import dev.lethewind.vibewindow.PEARL
 import dev.lethewind.vibewindow.Placement
 import dev.lethewind.vibewindow.SILVER
 import dev.lethewind.vibewindow.Scene
+import dev.lethewind.vibewindow.SleepTimer
 import dev.lethewind.vibewindow.SoundPreset
 import dev.lethewind.vibewindow.Track
 import dev.lethewind.vibewindow.WindowActions
@@ -181,7 +183,7 @@ private fun View.editor(description: String, prompt: String) = EditText(context)
     isSaveEnabled = false
     importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
     background = surface()
-    minHeight = dp(48)
+    minHeight = dp(TARGET)
     setPadding(dp(12), 0, dp(12), 0)
 }
 
@@ -189,6 +191,8 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
     DeckPanel(context, "空间混音", backdrop, close) {
     private val mute = button("静音") { actions.toggleMute() }.apply {
         icon(Glyph.MUTE, 18)
+        // Wide enough for both labels, so it stays under the ray that pressed it.
+        minWidth = dp(104)
         stateDescription = "有声"
     }
     private val tracks = Track.entries.associateWith { track ->
@@ -196,6 +200,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
     }
     private val field = SoundField(context)
     private val coexist = DeckSwitch(context, "与视频 / 阅读共存", actions::setCoexist)
+    private val spatial = DeckSwitch(context, "PICO 原生空间声", actions::setSpatialAudio)
     override val preferredWidth = 768
     private val load = button("载入", "载入混音") { actions.loadPreset() }
     private val addressError = label("请输入有效的 HTTPS 电台地址", 13, CHAMPAGNE).apply {
@@ -221,6 +226,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
             actions.deleteSoundPreset(preset.id)
         }
     }
+    private val restore = button("恢复内置", "恢复内置预设") { actions.restoreBuiltInPresets() }
     private val url = editor("HTTPS 电台地址", "https://…").apply {
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -256,6 +262,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
                 addView(action, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6) })
             }
         }, 6)
+        choices(listOf(restore), space = 6)
         section("网络电台 · HTTPS")
         row(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -263,6 +270,8 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
             addView(radio, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
         })
         row(addressError, 6)
+        section("头部追踪")
+        row(spatial)
     }
 
     private fun finishNaming(action: (String) -> Unit) {
@@ -288,6 +297,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
         }
         rename.isEnabled = preset?.builtIn == false
         delete.isEnabled = rename.isEnabled
+        restore.isEnabled = state.canRestorePresets
     }
 
     private fun startRadio() {
@@ -307,6 +317,7 @@ internal class MixPanel(context: Context, private val actions: WindowActions, ba
     override fun bind(state: WindowState) {
         field.bind(state.levels, state.muted)
         coexist.bind(state.coexist)
+        spatial.bind(state.spatialAudio)
         tracks.forEach { (track, slider) -> slider.bind(state.levels[track] ?: 0f) }
         if (mute.isSelected != state.muted) {
             mute.isSelected = state.muted
@@ -339,6 +350,7 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
     }
     private val hour12 = button("12 小时", "12 小时制") { actions.setHour24(false) }
     private val hour24 = button("24 小时", "24 小时制") { actions.setHour24(true) }
+    private val date = DeckSwitch(context, "日期与星期", actions::setClockDate)
     private val dimmer = Slider(context, "时钟亮度") { actions.setClockBrightness(it / 100f) }
     private var durations = FocusState()
     private val work = Slider(context, "专注时长", minutes = 120) {
@@ -347,14 +359,29 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
     private val rest = Slider(context, "休息时长", minutes = 60) {
         actions.setDurations(durations.workMinutes, it)
     }
+    private val lengths = FocusTimer.CHOICES.associateWith { (work, rest) ->
+        button("$work / $rest", "专注 $work 分钟，休息 $rest 分钟") { actions.setDurations(work, rest) }
+    }
+    // Always takes up its line, so nothing moves under the ray when an interval is held.
+    private val hint = label("", 13, SILVER)
+    private val today = label("", 14, SILVER)
+    private val clear = button("清零今日", "清零今日专注统计") { actions.clearFocusDay() }
 
     init {
         choices(listOf(clock, focus, chime))
         choices(positions.values, space = 6, title = "排布")
         choices(listOf(hour12, hour24), space = 6, title = "时制")
+        row(date, 6)
         row(dimmer)
+        choices(lengths.values, space = 6, title = "档位")
+        row(hint, 6)
         row(work)
         row(rest)
+        row(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(today, LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(clear, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        }, 6)
     }
 
     override fun bind(state: WindowState) {
@@ -368,6 +395,17 @@ internal class WidgetPanel(context: Context, actions: WindowActions, backdrop: B
         durations = state.focus
         work.bind(durations.workMinutes)
         rest.bind(durations.breakMinutes)
+        lengths.forEach { (length, button) ->
+            button.isSelected = length == durations.workMinutes to durations.breakMinutes
+        }
+        date.bind(state.clockDate)
+        val note = if (durations.heldMinutes > 0) "本轮仍为 ${durations.heldMinutes} 分钟，新时长下次生效"
+            else "专注 / 休息，单位为分钟"
+        if (hint.text.toString() != note) hint.text = note
+        val day = state.focusDay
+        val total = "今日 ${day.rounds} 轮 · ${day.minutes} 分钟"
+        if (today.text.toString() != total) today.text = total
+        clear.isEnabled = day.rounds > 0
     }
 }
 
@@ -382,22 +420,24 @@ internal class SleepPanel(context: Context, actions: WindowActions, backdrop: Ba
         fontFeatureSettings = "tnum"
         setPadding(0, dp(6), 0, dp(18))
     }
-    private val presets = listOf(15, 30, 45, 60).associateWith { minutes ->
+    private val presets = SleepTimer.CHOICES.associateWith { minutes ->
         button("$minutes 分钟", "睡眠 $minutes 分钟") { actions.setSleep(minutes) }
     }
+    private val extend = button("延长 15 分钟", "延长睡眠定时 15 分钟") { actions.extendSleep() }
     private val cancel = button("取消定时", "取消睡眠定时", quiet = true) { actions.setSleep(0) }
     private var lastSeconds: Int? = null
 
     init {
         row(remaining)
         choices(presets.values)
-        row(cancel, 6)
+        choices(listOf(extend, cancel), space = 6)
     }
 
     override fun bind(state: WindowState) {
         presets.forEach { (minutes, button) -> button.isSelected = minutes == state.sleepMinutes }
         val seconds = if (state.hasSleepTimer) state.sleepRemainingSeconds.coerceAtLeast(0) else null
         cancel.isEnabled = state.hasSleepTimer
+        extend.isEnabled = state.hasSleepTimer
         if (lastSeconds == seconds) return
         lastSeconds = seconds
         remaining.text = if (seconds != null) {

@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.net.URI
+import java.time.Duration
+import java.time.LocalDate
 import java.time.LocalTime
 import java.util.UUID
 
@@ -18,6 +20,7 @@ internal class WindowSession(
     val documents: LocalDocuments = LocalDocuments(context.applicationContext.contentResolver),
     private val localTime: () -> LocalTime = { LocalTime.now() },
     private val compactChanged: (Boolean) -> Unit = {},
+    private val localDate: () -> LocalDate = { LocalDate.now() },
     private val now: () -> Long = SystemClock::elapsedRealtime
 ) : WindowActions {
     interface Host {
@@ -35,7 +38,8 @@ internal class WindowSession(
     val backdrop get() = if (state.scene.local) previousScene else state.scene
     private val initialTime = localTime()
     var state = store.read(documents).let {
-        it.copy(levels = defaults(it.scene), period = it.preview ?: DayPeriod.at(initialTime))
+        it.copy(levels = defaults(it.scene), period = it.preview ?: DayPeriod.at(initialTime),
+            focusDay = it.focusDay.on(localDate().toEpochDay()))
     }
         private set
     private val focus = FocusTimer(state.focus)
@@ -84,10 +88,21 @@ internal class WindowSession(
         playback.sync(requestPlayback && !value.muted)
     }
 
+    /** A round belongs to the day it was due, even when the tick that notices it comes after midnight. */
+    private fun focusDay(ended: Boolean): FocusDay {
+        val today = localDate()
+        val current = state.focusDay.on(today.toEpochDay())
+        if (!ended || !focus.state.resting) return current
+        val due = today.atTime(localTime()).minus(Duration.ofMillis(focus.overdueMs)).toLocalDate()
+        return if (due == today) current.plus(focus.finishedMinutes) else current
+    }
+
     fun tick() {
         val time = now()
         val ended = focus.tick(time)
+        val day = focusDay(ended)
         rotateGallery(time)
+        timer.tick(time)
         val remaining = timer.seconds(time)
         val volume = timer.gain(time)
         val local = localTime()
@@ -98,14 +113,15 @@ internal class WindowSession(
         if (fraction >= 1f) transitionFrom = null
         val rest = state.controlsVisible && !state.controlsPinned && !state.compact &&
             volume > 0f && dock.due(time)
-        if (state.focus == focus.state && state.sleepMinutes == timer.minutes &&
+        if (state.focus == focus.state && state.focusDay == day && state.sleepMinutes == timer.minutes &&
             state.sleepRemainingSeconds == remaining && gain == volume &&
             state.period == period && light == ambience && !rest) return
         ambience = light
         gain = volume
-        update(state.copy(period = period, focus = focus.state, sleepMinutes = timer.minutes,
+        val persist = ended || state.focusDay != day
+        update(state.copy(period = period, focus = focus.state, focusDay = day, sleepMinutes = timer.minutes,
             sleepRemainingSeconds = remaining, controlsVisible = state.controlsVisible && !rest,
-            controlsResting = state.controlsResting || rest), persist = ended)
+            controlsResting = state.controlsResting || rest), persist = persist)
         if (ended && !asleep) host?.intervalFinished()
     }
 
@@ -224,6 +240,9 @@ internal class WindowSession(
             requestPlayback = !state.soundtrackMuted && value > 0)
     }
 
+    override fun setSpatialAudio(enabled: Boolean) =
+        update(state.copy(spatialAudio = enabled))
+
     override fun setCoexist(enabled: Boolean) =
         update(state.copy(coexist = enabled), requestPlayback = true)
 
@@ -250,13 +269,19 @@ internal class WindowSession(
     override fun resetMix() = update(state.copy(levels = defaults(state.scene), presetId = null),
         persist = false, requestPlayback = true)
 
-    /** Saving under the name of an own preset replaces it. */
+    /** Saving under the name of an own preset replaces it. A built-in one can be restored later. */
     override fun saveSoundPreset(name: String) {
         val own = state.customPresets
         val title = presetName(name) ?: generateSequence(1) { it + 1 }.map { "我的声场 $it" }
             .first { candidate -> state.soundPresets.none { it.name == candidate } }
-        if (builtInPresets.any { it.name == title }) {
-            host?.notifyUser("「$title」是内置预设，请换个名称")
+        val original = builtInPresets.firstOrNull { it.name == title }
+        if (original != null) {
+            val changed = original.copy(scene = state.scene.takeUnless { it.local }, period = state.preview,
+                levels = Track.entries.associateWith { state.levels[it] ?: 0f })
+            val others = state.changedPresets.filterNot { it.id == original.id }
+            update(state.copy(changedPresets = if (changed == original) others else others + changed,
+                presetId = original.id))
+            host?.notifyUser("已修改内置预设「$title」，可用「恢复内置」还原")
             return
         }
         val existing = own.firstOrNull { it.name == title }
@@ -302,6 +327,15 @@ internal class WindowSession(
         if (state.customPresets.none { it.id == id }) return
         update(state.copy(customPresets = state.customPresets.filterNot { it.id == id },
             presetId = state.presetId.takeUnless { it == id }))
+    }
+
+    override fun restoreBuiltInPresets() {
+        if (!state.canRestorePresets) return
+        val current = state.presetId?.takeIf { id -> builtInPresets.any { it.id == id } }
+        update(state.copy(changedPresets = emptyList()))
+        // The preset in use returns to its original as well, so the change can be heard at once.
+        if (current != null) applySoundPreset(current)
+        host?.notifyUser("已恢复内置预设，自定义预设未改动")
     }
 
     override fun toggleCollected() {
@@ -353,6 +387,7 @@ internal class WindowSession(
     override fun showFocus(visible: Boolean) = update(state.copy(focusVisible = visible))
     override fun setPlacement(placement: Placement) = update(state.copy(placement = placement))
     override fun setHour24(enabled: Boolean) = update(state.copy(hour24 = enabled))
+    override fun setClockDate(visible: Boolean) = update(state.copy(clockDate = visible))
     override fun setClockBrightness(value: Float) {
         if (value.isFinite()) update(state.copy(clockBrightness = value.coerceIn(0f, 1f)))
     }
@@ -364,7 +399,7 @@ internal class WindowSession(
 
     override fun toggleFocus() {
         val ended = focus.toggle(now())
-        update(state.copy(focus = focus.state), persist = ended)
+        update(state.copy(focus = focus.state, focusDay = focusDay(ended)), persist = ended)
         if (ended && !asleep) host?.intervalFinished()
     }
 
@@ -373,10 +408,17 @@ internal class WindowSession(
         update(state.copy(focus = focus.state))
     }
 
+    override fun clearFocusDay() = update(state.copy(focusDay = FocusDay(localDate().toEpochDay())))
+
     override fun setFocusChime(enabled: Boolean) = update(state.copy(focusChime = enabled))
 
     override fun setSleep(minutes: Int) {
         timer.set(minutes, now())
+        tick()
+    }
+
+    override fun extendSleep() {
+        timer.extend(SleepTimer.EXTENSION, now())
         tick()
     }
 

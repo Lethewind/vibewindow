@@ -64,8 +64,9 @@ class WidgetLayer internal constructor(
             placement = state.placement
             requestLayout()
         }
-        if (state.clockVisible) clock.bind(state.hour24, state.clockBrightness, bare = !state.controlsVisible)
-        if (state.focusVisible) focus.bind(state.focus, state.focusChime)
+        if (state.clockVisible) clock.bind(state.hour24, state.clockBrightness,
+            bare = !state.controlsVisible, showDate = state.clockDate)
+        if (state.focusVisible) focus.bind(state.focus, state.focusDay, state.focusChime)
         focus.bare = !state.controlsVisible
         clock.visibility = if (state.clockVisible) VISIBLE else GONE
         focus.visibility = if (state.focusVisible) VISIBLE else GONE
@@ -85,7 +86,7 @@ class WidgetLayer internal constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val safeHeight = height - dp(90)
+        val safeHeight = height - dp(98)
         if (glow.alpha == 0 || safeHeight <= 0) return
         canvas.save()
         canvas.scale(width.toFloat(), safeHeight.toFloat())
@@ -101,19 +102,19 @@ class WidgetLayer internal constructor(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         setMeasuredDimension(getDefaultSize(0, widthMeasureSpec), getDefaultSize(0, heightMeasureSpec))
         val availableWidth = (measuredWidth - 2 * dp(36)).coerceAtLeast(0)
-        val availableHeight = (measuredHeight - dp(36) - dp(90)).coerceAtLeast(0)
+        val availableHeight = (measuredHeight - dp(36) - dp(98)).coerceAtLeast(0)
         val split = bothVisible && placement == Placement.SPLIT
         val column = if (split) ((availableWidth - dp(12)) / 2).coerceAtLeast(0) else availableWidth
         val room = (availableHeight - if (stacked) dp(12) else 0).coerceAtLeast(0)
 
-        // At full size the two faces are 232 x (96 + 136) dp. In a short window
+        // At full size the two faces are 232 x (96 + 144) dp. In a short window
         // keep enough width for the buttons and compress the faces vertically.
         val widthLimit = if (stacked) room.coerceIn(dp(144), dp(FACE_WIDTH)) else dp(FACE_WIDTH)
         val panelWidth = minOf(column, widthLimit)
         val clockRoom = if (stacked) room * CLOCK_HEIGHT / FACE_WIDTH else room
         val clockHeight = minOf(clockRoom, panelWidth * CLOCK_HEIGHT / FACE_WIDTH)
         val focusRoom = if (stacked) room - clockHeight else room
-        val focusHeight = minOf(focusRoom, panelWidth * DIAL_HEIGHT / FACE_WIDTH + dp(56))
+        val focusHeight = minOf(focusRoom, panelWidth * DIAL_HEIGHT / FACE_WIDTH + dp(64))
         if (clock.visibility == VISIBLE) clock.measureExactly(panelWidth, clockHeight)
         if (focus.visibility != VISIBLE) return
         if (focus.bare) {

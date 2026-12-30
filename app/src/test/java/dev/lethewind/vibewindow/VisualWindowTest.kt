@@ -41,6 +41,7 @@ import org.robolectric.shadows.ShadowMediaPlayer
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.time.Duration
+import java.time.LocalDate
 import java.time.LocalTime
 
 @RunWith(RobolectricTestRunner::class)
@@ -147,6 +148,8 @@ class VisualWindowTest {
 
     private fun tapLabel(label: String) {
         val target = control(label)
+        // Scroll like a user would when a panel is taller than the window.
+        if (target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)) layout()
         val bounds = Rect(0, 0, target.width, target.height)
         window.offsetDescendantRectToMyCoords(target, bounds)
         assertTrue("$label outside window", bounds.intersect(0, 0, width, height))
@@ -474,7 +477,7 @@ class VisualWindowTest {
             tapLabel("静音")
             outputChanged(1f)
             session.setSleep(15)
-            elapsed = 870_000
+            elapsed = 892_500
             session.tick()
             assertEquals(level * .32f * .5f, decoder.leftVolume, .001f)
             elapsed = 900_000
@@ -593,7 +596,7 @@ class VisualWindowTest {
         val starts = output.activationCount
         session.setSleep(15)
         session.setBrightness(0.8f)
-        elapsed = 865_000
+        elapsed = 892_500
         session.tick()
         assertEquals(starts, output.activationCount)
         assertEquals(1, streams.size)
@@ -762,8 +765,12 @@ class VisualWindowTest {
             tapLabel("睡眠 $duration 分钟")
             assertEquals(duration * 60, session.state.sleepRemainingSeconds)
         }
+        tapLabel("延长睡眠定时 15 分钟")
+        assertEquals(75 * 60, session.state.sleepRemainingSeconds)
+        assertEquals("75 分钟", (control("睡眠") as TextView).text.toString())
         snapshot("timer")
         tapLabel("取消睡眠定时")
+        assertEquals("睡眠", (control("睡眠") as TextView).text.toString())
         assertEquals(0, session.state.sleepMinutes)
         tapLabel("关闭面板")
         tapLabel("开始")
@@ -1117,7 +1124,7 @@ class VisualWindowTest {
         elapsed = 60_001
         session.tick()
         assertEquals(1, output.chimes)
-        elapsed = 870_000
+        elapsed = 892_500
         session.tick()
         assertEquals(0.5f, output.volume)
         val fading = snapshot("sleep")
@@ -1139,5 +1146,129 @@ class VisualWindowTest {
         assertFalse(output.audible)
         activity.resume()
         assertTrue(output.audible)
+    }
+
+    /** Runs what the window sends to its worker only when told to, and never on the main thread. */
+    private class HeldWorker : kotlinx.coroutines.CoroutineDispatcher() {
+        private val queue = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) { queue.add(block) }
+        fun run() = Thread { while (true) (queue.poll() ?: break).run() }.run { start(); join() }
+    }
+
+    @Test fun builtInScenesDecodeOffTheMainThreadAndOnlyTheLastChoiceIsShown() {
+        val worker = HeldWorker()
+        val next = WindowSession(activity.get(), ::sceneMix, testDocuments(worker), localTime = { LocalTime.NOON }) { elapsed }
+        next.selectScene(Scene.TOKYO)
+        window = VibeWindow(activity.get(), session = next, soundFactory = { _, _ -> RecordingOutput() })
+        activity.get().setContentView(window)
+        worker.run()
+        layout()
+        val landscape = window.descendants.filterIsInstance<LandscapeView>().single()
+        val before = landscape.scenery
+        assertTrue(before is dev.lethewind.vibewindow.scenery.TokyoScenery)
+        next.selectScene(Scene.CABIN)
+        layout()
+        assertSame(before, landscape.scenery)
+        next.selectScene(Scene.AURORA)
+        layout()
+        assertSame(before, landscape.scenery)
+        worker.run()
+        layout()
+        assertTrue(landscape.scenery is dev.lethewind.vibewindow.scenery.AuroraScenery)
+    }
+
+    @Test fun leavingAPlayingVideoShowsTheNextSceneryAtOnce() {
+        ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(900, 5) }
+        ShadowMediaPlayer.setCreateListener { _, decoder ->
+            ReflectionHelpers.setField(decoder, "videoWidth", 1280)
+            ReflectionHelpers.setField(decoder, "videoHeight", 720)
+        }
+        val landscape = window.descendants.filterIsInstance<LandscapeView>().single()
+        for (scene in listOf(Scene.CABIN, Scene.CABIN, Scene.AURORA)) {
+            session.importMedia(Scene.VIDEO, Uri.parse("content://documents/rain.webm"))
+            layout()
+            val video = window.descendants.filterIsInstance<VideoPane>().single()
+            val texture = SurfaceTexture(0)
+            video.setSurfaceTexture(texture)
+            video.onSurfaceTextureAvailable(texture, width, height)
+            layout()
+            video.onSurfaceTextureUpdated(texture)
+            assertFalse(landscape.visibility == View.VISIBLE)
+            assertNull(landscape.scenery)
+            session.selectScene(scene)
+            layout()
+            assertTrue(landscape.visibility == View.VISIBLE)
+            assertNotNull("$scene is black", landscape.scenery)
+            assertTrue(window.descendants.none { it is VideoPane })
+            texture.release()
+        }
+    }
+
+    @Test fun resumingKeepsTheDecodedPhotoInsteadOfDecodingItAgain() {
+        val owner = activity.get()
+        val photo = Uri.parse("content://documents/kept.webp")
+        shadowOf(owner.contentResolver).registerInputStreamSupplier(photo) { owner.assets.open("scenery/alps_train.webp") }
+        session.importMedia(Scene.PHOTO, photo)
+        layout()
+        val landscape = window.descendants.filterIsInstance<LandscapeView>().single()
+        val shown = landscape.scenery
+        assertTrue(shown is LocalPhoto)
+        activity.pause()
+        activity.resume()
+        layout()
+        assertSame(shown, landscape.scenery)
+        assertEquals(Scene.PHOTO, session.state.scene)
+    }
+
+    @Test fun lengthDateAndDayTotalsWorkFromThePanelAndShowOnTheCard() {
+        session.setControlsPinned(true)
+        session.showFocus(true)
+        session.setDurations(1, 1)
+        tapLabel("开始")
+        elapsed = 60_000
+        session.tick()
+        val card = window.descendants.first { it.contentDescription?.startsWith("休息，剩余") == true }
+        assertEquals("今日 1 轮 · 1 分钟", card.stateDescription)
+        tapLabel("小组件")
+        for ((work, rest) in FocusTimer.CHOICES) {
+            tapLabel("专注 $work 分钟，休息 $rest 分钟")
+            assertEquals(work to rest, session.state.focus.workMinutes to session.state.focus.breakMinutes)
+        }
+        tapLabel("日期与星期")
+        assertTrue(session.state.clockDate)
+        tapLabel("清零今日专注统计")
+        assertEquals(0, session.state.focusDay.rounds)
+        assertEquals("今日 0 轮 · 0 分钟", card.stateDescription)
+        assertFalse(control("清零今日专注统计").isEnabled)
+        snapshot("focus-day")
+    }
+
+    @Test fun theClockDateFollowsMidnightAndTheSwitch() {
+        var date = LocalDate.of(2026, 12, 31)
+        var now = LocalTime.of(23, 59)
+        val clock = FlipClock(activity.get(), currentDate = { date }) { now }
+        clock.bind(true, 1f, showDate = true)
+        assertEquals("23:59 12月31日 周四", clock.contentDescription)
+        date = date.plusDays(1)
+        now = LocalTime.MIDNIGHT
+        clock.bind(false, 1f, showDate = true)
+        assertEquals("12:00 AM 1月1日 周五", clock.contentDescription)
+        clock.bind(true, 1f)
+        assertEquals("00:00", clock.contentDescription)
+    }
+
+    @Test fun theRestoreButtonBringsBackABuiltInPresetFromThePanel() {
+        tapLabel("混音")
+        assertFalse(control("恢复内置预设").isEnabled)
+        session.saveSoundPreset("海边")
+        val own = session.state.customPresets
+        session.applySoundPreset("rain-focus")
+        session.setLevel(Track.RAIL, .6f)
+        session.saveSoundPreset("雨夜专注")
+        tapLabel("恢复内置预设")
+        assertEquals(builtInPresets + own, session.state.soundPresets)
+        assertEquals(0f, session.state.levels[Track.RAIL])
+        assertEquals("rain-focus", session.state.presetId)
+        assertFalse(control("恢复内置预设").isEnabled)
     }
 }

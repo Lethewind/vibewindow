@@ -9,3 +9,4 @@ local.properties
 *.jks
 __pycache__/
 .DS_Store
+app/.cxx/

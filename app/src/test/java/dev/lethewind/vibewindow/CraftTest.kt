@@ -63,7 +63,7 @@ class CraftTest {
 
     @Before fun mount() {
         val context = activity.setup().get()
-        session = WindowSession(context, ::sceneMix, localTime = { LocalTime.NOON }) { 0L }
+        session = WindowSession(context, ::sceneMix, testDocuments(), localTime = { LocalTime.NOON }) { 0L }
         window = VibeWindow(context, session = session, soundFactory = { _, _ -> Silence })
         context.setContentView(window)
         layout()
@@ -324,7 +324,7 @@ class CraftTest {
                 val targets = deck.descendants.filter { it.isShown && (it is Button || it is SeekBar) }.toList()
                 for (target in targets) {
                     assertTrue("$tab: ${target.contentDescription} is ${target.width} x ${target.height}",
-                        target.width >= 48 && target.height >= 48)
+                        target.width >= 56 && target.height >= 56)
                 }
                 val rects = targets.map(::place)
                 val dock = deck.descendants.filterIsInstance<HorizontalScrollView>().single().descendants.toSet()
@@ -431,8 +431,68 @@ class CraftTest {
         val shot = pixels("density-2x")
         assertEquals(0, shot[0])
         val fader = window.descendants.filterIsInstance<SeekBar>().first { it.isShown }
-        assertTrue(fader.height >= 96)
+        assertTrue(fader.height >= 112)
         val dock = window.descendants.first { it.contentDescription == "一键纯净" }
         assertTrue(place(dock).bottom < height - 32)
+    }
+
+    @Test fun clockDateAndHalfDayStayReadableOverDarkAndBrightScenery() {
+        fun luminance(color: Int): Double {
+            fun linear(v: Int) = (v / 255.0).let { if (it <= .03928) it / 12.92 else ((it + .055) / 1.055).pow(2.4) }
+            return .2126 * linear(Color.red(color)) + .7152 * linear(Color.green(color)) + .0722 * linear(Color.blue(color))
+        }
+        session.setHour24(false)
+        session.setClockDate(true)
+        for (bare in listOf(false, true)) {
+            if (bare) session.toggleControls()
+            for (scene in listOf(Scene.TOKYO, Scene.ALPS)) {
+                session.selectScene(scene)
+                layout()
+                val shot = pixels("clock-${scene.name.lowercase()}${if (bare) "-pure" else ""}")
+                val clock = place(window.descendants.filterIsInstance<WidgetLayer>().single().getChildAt(0))
+                val scale = clock.width() / 232f
+                for ((label, area) in mapOf("date" to Rect(76, 77, 156, 92), "half day" to Rect(190, 56, 218, 76))) {
+                    val values = (area.top until area.bottom).flatMap { y ->
+                        (area.left until area.right).map { x ->
+                            luminance(shot[(clock.top + (y * scale).toInt()) * width + clock.left + (x * scale).toInt()])
+                        }
+                    }.sorted()
+                    val contrast = (values.last() + .05) / (values[values.size / 2] + .05)
+                    println("clock $label on $scene bare=$bare contrast $contrast")
+                    assertTrue("$label on $scene, bare=$bare: $contrast", contrast >= 4.5)
+                }
+            }
+        }
+    }
+
+    @Test fun widgetPanelKeepsItsTargetsAndLabelsWhileAnIntervalIsHeld() {
+        for ((w, h) in listOf(1280 to 800, 720 to 480)) {
+            width = w
+            height = h
+            session.resetFocus()
+            session.setDurations(25, 5)
+            click("小组件")
+            val button = window.descendants.first { it.contentDescription == "专注 50 分钟，休息 10 分钟" }
+            val before = place(button)
+            session.toggleFocus()
+            assertTrue(button.performClick())
+            layout()
+            assertTrue(button.isSelected)
+            assertTrue(session.state.focus.running)
+            assertEquals(25 * 60, session.state.focus.remainingSeconds)
+            assertEquals("The layout moved under the ray", before, place(button))
+            val deck = window.descendants.filterIsInstance<ControlDeck>().single()
+            for (target in deck.descendants.filter { it.isShown && it is Button }) {
+                assertTrue("${target.contentDescription}", target.width >= 56 && target.height >= 56)
+            }
+            for (text in deck.descendants.filterIsInstance<TextView>().filter { it.isShown && it.text.isNotEmpty() }) {
+                val lines = text.layout ?: continue
+                assertEquals("Wraps ${text.text}", 1, lines.lineCount)
+                assertTrue("Clips ${text.text}",
+                    lines.getLineWidth(0) <= text.width - text.compoundPaddingLeft - text.compoundPaddingRight + 1f)
+            }
+            pixels("widget-panel-$w")
+            click("关闭面板")
+        }
     }
 }

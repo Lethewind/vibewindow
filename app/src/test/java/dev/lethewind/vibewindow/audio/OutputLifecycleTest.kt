@@ -18,6 +18,7 @@ import dev.lethewind.vibewindow.VibeWindow
 import dev.lethewind.vibewindow.WindowSession
 import dev.lethewind.vibewindow.testDocuments
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,11 +92,22 @@ class OutputLifecycleTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
+    // The lifecycle cases below exercise the native engine, which is off by default.
+    @Before fun switchNativeOn() = sound.setNative(true)
+
     @After fun shutdown() {
         sound.close()
         sound.close()
         worker.looper.thread.join(4000)
         assertFalse(worker.looper.thread.isAlive)
+    }
+
+    @Test fun nativeEngineStaysOffUntilSwitchedOn() {
+        sound.setNative(false)
+        sound.setMix(sceneMix(Scene.TOKYO), 1f)
+        sound.setActive(true)
+        deliver()
+        assertNull(currentRenderer())
     }
 
     @Test fun libraryLoadFailureUsesTheOriginalKotlinMix() {
@@ -344,6 +356,7 @@ class OutputLifecycleTest {
             assertFalse(view.isAttachedToWindow)
         }
         try {
+            session.setSpatialAudio(true)
             session.setCoexist(true)
             session.setRadio("https://example.org/stream", true)
             val first = mount(window.get(), false)

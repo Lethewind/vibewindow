@@ -1,5 +1,8 @@
 package dev.lethewind.vibewindow.audio
 
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.atan2
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -94,6 +97,8 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
         closed = true
         worker.postAtFrontOfQueue {
             session?.end()
+            loader.shutdown()
+            handoff.getAndSet(null)?.close()
             thread.quit()
         }
     }
@@ -112,9 +117,54 @@ class SpatialSoundscape(context: Context, private val outputChanged: (Float) -> 
         }
     }
 
+    @Volatile private var wantsNative = false
+    @Volatile private var windowYaw = 0f
+    // Engines are opened and closed here, never in the audio loop.
+    private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "pico-loader") }
+
+    // A renderer on its way from the loader to the worker; close() collects strays.
+    private val handoff = AtomicReference<PicoRenderer?>()
+
+    private fun retire(renderer: PicoRenderer) {
+        if (loader.isShutdown) renderer.reportAndClose() else loader.execute(renderer::reportAndClose)
+    }
+
+    override fun setNative(enabled: Boolean) {
+        if (wantsNative == enabled || loader.isShutdown) return
+        wantsNative = enabled
+        worker.post {
+            val target = mixer ?: return@post
+            if (!enabled) {
+                target.switchTo(null)
+                return@post
+            }
+            val count = soundField().size
+            loader.execute {
+                val renderer = PicoRenderer.open(assets, count) ?: return@execute
+                renderer.joinMidStream()
+                handoff.getAndSet(renderer)?.close()
+                val delivered = worker.post {
+                    val arrived = handoff.getAndSet(null) ?: return@post
+                    if (mixer === target && wantsNative) target.switchTo(arrived) else retire(arrived)
+                }
+                if (!delivered || closed) handoff.getAndSet(null)?.close()
+            }
+        }
+    }
+
+    override fun placeWindow(x: Float, y: Float, z: Float) {
+        if (!x.isFinite() || !z.isFinite() || x == 0f && z == 0f) return
+        val yaw = atan2(x, -z)
+        if (yaw == windowYaw) return
+        windowYaw = yaw
+        worker.post { mixer?.yaw = yaw }
+    }
+
     private fun newMixer(): SoundscapeMixer {
         val voices = soundField()
-        return SoundscapeMixer(voices, PicoRenderer.open(assets, voices.size))
+        // Off unless switched on; the Kotlin mixer is the safe path.
+        val renderer = if (wantsNative) PicoRenderer.open(assets, voices.size) else null
+        return SoundscapeMixer(voices, renderer, ::retire).also { it.yaw = windowYaw }
     }
 
     private inner class Session : Runnable, AudioManager.OnAudioFocusChangeListener {

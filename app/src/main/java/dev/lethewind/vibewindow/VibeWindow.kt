@@ -27,12 +27,15 @@ import dev.lethewind.vibewindow.controls.hoverRing
 import dev.lethewind.vibewindow.scenery.AlpsScenery
 import dev.lethewind.vibewindow.scenery.AuroraScenery
 import dev.lethewind.vibewindow.scenery.CabinScenery
+import dev.lethewind.vibewindow.scenery.Photograph
+import dev.lethewind.vibewindow.scenery.Scenery
 import dev.lethewind.vibewindow.scenery.TokyoScenery
 import dev.lethewind.vibewindow.widgets.WidgetLayer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 internal class VibeWindow(
@@ -63,7 +66,7 @@ internal class VibeWindow(
             setColor(PEARL.fade(.55f))
             setStroke(dp(1), Color.BLACK.fade(.18f))
         }
-        background = InsetDrawable(line, dp(56), dp(30), dp(56), dp(12))
+        background = InsetDrawable(line, dp(56), dp(38), dp(56), dp(12))
         contentDescription = "唤醒控制栏"
         isVisible = false
         setOnClickListener { session.toggleControls() }
@@ -90,6 +93,9 @@ internal class VibeWindow(
     }
     private var videoPane: VideoPane? = null
     private var photoJob: Job? = null
+    private var sceneryJob: Job? = null
+    /** What covers the video until its first frame. */
+    private var cover: Scenery? = null
     private var rendered: WindowState? = null
     private var active = false
     private val bindings = WindowBindings(this, stage?.owner, ::activate, session::importMedia, ::handleBack, ::handleEscape)
@@ -118,10 +124,10 @@ internal class VibeWindow(
         addView(dimmer)
         addView(overlay)
         overlay.addView(widgets)
-        stageButton?.let { overlay.addView(it, LayoutParams(dp(112), dp(48), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        stageButton?.let { overlay.addView(it, LayoutParams(dp(120), dp(56), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
             .apply { topMargin = dp(28) }) }
         overlay.addView(deck)
-        overlay.addView(handle, LayoutParams(dp(160), dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        overlay.addView(handle, LayoutParams(dp(160), dp(56), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         addView(shade)
         setOnClickListener {
             val locked = session.state.controlsPinned && session.state.controlsVisible
@@ -336,7 +342,7 @@ internal class VibeWindow(
         if (!awake) {
             cancelPhoto()
         } else if (state.scene == Scene.PHOTO && photoJob == null) {
-            loadPhoto(requireNotNull(state.media).uri)
+            loadPhoto(requireNotNull(state.media).uri, turned = replacingPhoto)
         }
         videoPane?.bind(if (awake) session.video else null)
     }
@@ -346,28 +352,63 @@ internal class VibeWindow(
         photoJob = null
     }
 
-    private fun loadPhoto(uri: Uri) {
+    private fun loadPhoto(uri: Uri, turned: Boolean) {
+        // Waking or resuming keeps the picture that is still on the wall, provided its file is still there.
+        // Turning to a file always reads it, even when the gallery comes round to the same one.
+        val shown = !turned && (landscape.scenery as? LocalPhoto)?.uri == uri
         photoJob = CoroutineScope(Dispatchers.Main).launch {
+            if (shown) {
+                if (!session.documents.readable(uri)) session.mediaFailed(uri)
+                return@launch
+            }
             val photo = session.documents.photo(uri)
-            if (photo == null) session.mediaFailed(uri) else landscape.scenery = photo
+            if (photo == null) session.mediaFailed(uri) else {
+                sceneryJob?.cancel()
+                landscape.scenery = photo
+            }
+        }
+    }
+
+    /** The previous view stays up while the next photograph is decoded on a worker thread. */
+    private fun show(next: Photograph) {
+        sceneryJob = CoroutineScope(Dispatchers.Main.immediate).launch {
+            if (!next.developed) {
+                try {
+                    withContext(session.documents.io) { next.develop() }
+                } catch (_: OutOfMemoryError) {
+                    if (landscape.scenery != null) return@launch
+                }
+            }
+            if (videoPane == null || landscape.isVisible) landscape.scenery = next
+            if (videoPane != null) cover = next
         }
     }
 
     private fun display(scene: Scene) {
+        sceneryJob?.cancel()
+        if (scene != Scene.VIDEO) {
+            // Unbinding uncovers the landscape again, so the old cover bridges the next decode.
+            videoPane?.let {
+                it.bind(null)
+                removeView(it)
+            }
+            videoPane = null
+        }
+        cover = null
         // The last photograph stays up until the next one is decoded.
         if (!scene.local || landscape.scenery == null || (landscape.scenery is LocalPhoto && scene != Scene.PHOTO)) {
-            landscape.scenery = when (session.backdrop) {
+            show(when (session.backdrop) {
                 Scene.TOKYO -> TokyoScenery(context.assets)
                 Scene.ALPS -> AlpsScenery(context.assets)
                 Scene.CABIN -> CabinScenery(context.assets)
                 Scene.AURORA -> AuroraScenery(context.assets)
                 Scene.VIDEO, Scene.PHOTO -> error("Local media needs a built-in backdrop")
-            }
+            })
         }
         landscape.isVisible = true
         if (scene == Scene.VIDEO) {
             // Cover the texture with the last scenery until the first decoded frame arrives.
-            val cover = landscape.scenery
+            if (sceneryJob?.isActive != true) cover = landscape.scenery
             videoPane = VideoPane(context, session.playback.video) { ready ->
                 landscape.isVisible = !ready
                 // Stop sampling the cover for glass while the video is visible.
@@ -381,12 +422,6 @@ internal class VibeWindow(
                 it.clipToOutline = true
                 addView(it, 0)
             }
-        } else {
-            videoPane?.let {
-                it.bind(null)
-                removeView(it)
-            }
-            videoPane = null
         }
     }
 

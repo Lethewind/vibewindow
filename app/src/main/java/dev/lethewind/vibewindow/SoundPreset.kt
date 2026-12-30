@@ -43,8 +43,16 @@ internal fun encodePresets(presets: List<SoundPreset>): String = JSONArray().app
     })
 }.toString()
 
+internal fun decodePresets(raw: String?): List<SoundPreset> =
+    readPresets(raw).filter { saved -> builtInPresets.none { it.id == saved.id } }.take(MAX_PRESETS)
+
+/** Only the view, the period and the faders of a built-in preset can change. Its name cannot. */
+internal fun decodeChangedPresets(raw: String?): List<SoundPreset> = readPresets(raw).mapNotNull { saved ->
+    builtInPresets.firstOrNull { it.id == saved.id }?.let { saved.copy(name = it.name, builtIn = true) }
+}
+
 /** One damaged entry never costs the others. */
-internal fun decodePresets(raw: String?): List<SoundPreset> = decodeEach(raw) decode@{ item ->
+private fun readPresets(raw: String?): List<SoundPreset> = decodeEach(raw) decode@{ item ->
     val levels = item.getJSONObject("levels")
     val scene = item.optString("scene")
     SoundPreset(
@@ -56,7 +64,7 @@ internal fun decodePresets(raw: String?): List<SoundPreset> = decodeEach(raw) de
             levels.optDouble(track.name, 0.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
         }
     )
-}.filter { saved -> builtInPresets.none { it.id == saved.id } }.distinctBy { it.id }.take(MAX_PRESETS)
+}.distinctBy { it.id }
 
 internal inline fun <T : Any> decodeEach(raw: String?, read: (JSONObject) -> T?): List<T> {
     val items = runCatching { JSONArray(raw ?: "[]") }.getOrNull() ?: return emptyList()

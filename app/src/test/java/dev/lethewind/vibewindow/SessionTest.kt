@@ -12,6 +12,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.time.LocalDate
 import java.time.LocalTime
 import java.util.concurrent.Executor
 
@@ -20,6 +21,7 @@ import java.util.concurrent.Executor
 class SessionTest {
     private var time = 0L
     private var wall = LocalTime.NOON
+    private var date = LocalDate.of(2026, 12, 31)
     private var picked = false
     private var flashes = 0
     private val notices = mutableListOf<String>()
@@ -34,7 +36,7 @@ class SessionTest {
 
     private fun load() = WindowSession(RuntimeEnvironment.getApplication(), { scene ->
         Track.entries.associateWith { if (scene == Scene.TOKYO) 0.2f else 0.4f }
-    }, documents = testDocuments(), localTime = { wall }, now = { time })
+    }, documents = testDocuments(), localTime = { wall }, localDate = { date }, now = { time })
 
     @Before fun start() {
         session = load()
@@ -242,17 +244,36 @@ class SessionTest {
         session.setLevel(Track.WIND, 0.13f)
         session.setBrightness(0.46f)
         session.setSleep(15)
-        time = 870_000
+        time = 892_500
         session.tick()
         assertEquals(0.5f, session.gain)
-        assertEquals(30, session.state.sleepRemainingSeconds)
+        assertEquals(8, session.state.sleepRemainingSeconds)
         time = 901_000
         session.tick()
         assertTrue(session.asleep)
+        assertEquals(0, session.state.sleepMinutes)
+        assertEquals(0, session.state.sleepRemainingSeconds)
         session.setSleep(0)
         assertEquals(1f, session.gain)
         assertEquals(0.46f, session.state.brightness)
         assertEquals(0.13f, session.state.levels[Track.WIND])
+    }
+
+    @Test fun extendingDuringTheFadeKeepsPlayingAndEasesBack() {
+        session.setSleep(15)
+        time = 892_500
+        session.tick()
+        session.extendSleep()
+        assertEquals(.5f, session.gain, .001f)
+        assertEquals(15 * 60 + 8, session.state.sleepRemainingSeconds)
+        time += 300
+        session.tick()
+        assertTrue(session.gain in .7f..<1f)
+        time += 300
+        session.tick()
+        assertEquals(1f, session.gain)
+        assertFalse(session.asleep)
+        assertFalse(session.state.spatialAudio)
     }
 
     @Test fun soundPresetsAreCreatedAppliedRenamedReplacedAndDeletedAcrossRestarts() {
@@ -441,5 +462,134 @@ class SessionTest {
         assertFalse(state.clockVisible || state.hour24)
         assertEquals(Placement.LEFT, state.placement)
         assertEquals(0.22f, state.clockBrightness)
+    }
+
+    private fun finishInterval() {
+        session.toggleFocus()
+        time += session.state.focus.durationSeconds * 1000L
+        session.tick()
+    }
+
+    @Test fun todayCountsFinishedWorkWithItsRealLengthAndSurvivesRestart() {
+        session.toggleFocus()
+        session.setDurations(50, 10)
+        time += 25 * 60_000L
+        session.tick()
+        session.tick()
+        val day = date.toEpochDay()
+        assertEquals(FocusDay(day, 1, 25), session.state.focusDay)
+        finishInterval()
+        assertEquals("A break is not work", FocusDay(day, 1, 25), session.state.focusDay)
+        finishInterval()
+        assertEquals(FocusDay(day, 2, 75), load().state.focusDay)
+        session.resetFocus()
+        assertEquals("Reset belongs to the timer", FocusDay(day, 2, 75), load().state.focusDay)
+    }
+
+    @Test fun clearingTodayLeavesTheRunningTimerAlone() {
+        session.setDurations(1, 1)
+        finishInterval()
+        finishInterval()
+        session.toggleFocus()
+        val focus = session.state.focus
+        session.clearFocusDay()
+        assertEquals(focus, session.state.focus)
+        assertEquals(FocusDay(date.toEpochDay()), load().state.focusDay)
+        assertEquals(1, load().state.focus.completed)
+    }
+
+    @Test fun aNewLocalDayStartsFromZeroWhileOpenAndAfterReopening() {
+        session.setDurations(1, 1)
+        finishInterval()
+        assertEquals(1, session.state.focusDay.rounds)
+        date = date.plusDays(1)
+        assertEquals(FocusDay(date.toEpochDay()), load().state.focusDay)
+        session.tick()
+        assertEquals(FocusDay(date.toEpochDay()), session.state.focusDay)
+        // The reset is stored, so turning the date back cannot revive old numbers.
+        date = date.minusDays(1)
+        assertEquals(0, load().state.focusDay.rounds)
+    }
+
+    @Test fun aRoundCountsForTheDayItWasDue() {
+        session.setDurations(25, 5)
+        session.toggleFocus()
+        // Due at 23:59:50, noticed twenty seconds later.
+        time += 25 * 60_000L + 20_000L
+        date = date.plusDays(1)
+        wall = LocalTime.of(0, 0, 10)
+        session.tick()
+        assertEquals(1, session.state.focus.completed)
+        assertEquals(FocusDay(date.toEpochDay()), session.state.focusDay)
+        finishInterval()
+        // Begun yesterday, finished ten seconds into today.
+        session.toggleFocus()
+        time += 25 * 60_000L
+        session.tick()
+        assertEquals(FocusDay(date.toEpochDay(), 1, 25), session.state.focusDay)
+    }
+
+    @Test fun damagedDayTotalsNeverGoNegativeAndTheDateSwitchPersists() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("window", 0).edit()
+            .putLong("focusDay", date.toEpochDay()).putInt("focusDayRounds", -4).putInt("focusDayMinutes", -9).apply()
+        assertEquals(FocusDay(date.toEpochDay()), load().state.focusDay)
+        assertFalse(session.state.clockDate)
+        session.setClockDate(true)
+        assertTrue(load().state.clockDate)
+    }
+
+    @Test fun changedBuiltInPresetsReturnToTheirOriginalsWithoutTouchingOwnOnes() {
+        assertFalse(session.state.canRestorePresets)
+        session.setLevel(Track.FIRE, .9f)
+        session.saveSoundPreset("归途")
+        val own = session.state.customPresets
+        for (original in builtInPresets) {
+            session.applySoundPreset(original.id)
+            // Only changes saved in earlier rounds count. Applying a preset is not a change.
+            assertEquals(session.state.changedPresets.isNotEmpty(), session.state.canRestorePresets)
+            session.previewPeriod(DayPeriod.DUSK)
+            session.setLevel(Track.RAIL, .77f)
+            assertTrue(session.state.canRestorePresets)
+            session.saveSoundPreset(original.name)
+            session.applySoundPreset(own.single().id)
+        }
+        session = load()
+        session.attach(host)
+        assertEquals(3, session.state.changedPresets.size)
+        assertEquals(builtInPresets.map { it.name } + "归途", session.state.soundPresets.map { it.name })
+        session.applySoundPreset("rain-focus")
+        assertEquals(.77f, session.state.levels[Track.RAIL])
+        session.restoreBuiltInPresets()
+        assertEquals(builtInPresets.first().levels, session.state.levels)
+        assertEquals(DayPeriod.NIGHT, session.state.preview)
+        assertFalse(session.state.canRestorePresets)
+        assertEquals(builtInPresets + own, load().state.soundPresets)
+    }
+
+    @Test fun restoringWhileAnOwnPresetPlaysKeepsItPlaying() {
+        session.applySoundPreset("forest-nap")
+        session.setLevel(Track.RAIL, .5f)
+        session.saveSoundPreset("林间午休")
+        session.selectScene(Scene.ALPS)
+        session.setLevel(Track.WIND, .31f)
+        session.saveSoundPreset("山风")
+        val before = session.state
+        session.restoreBuiltInPresets()
+        assertEquals(before.copy(changedPresets = emptyList()), session.state)
+        // Saving the untouched original is not a change.
+        session.applySoundPreset("forest-nap")
+        session.saveSoundPreset("林间午休")
+        assertFalse(session.state.canRestorePresets)
+    }
+
+    @Test fun damagedChangesFallBackToTheOriginalPresets() {
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("window", 0)
+        prefs.edit().putString("changedPresets", """[{"id":"rain-focus","name":"x","levels":{"RAIN":1}},
+            |{"id":"aurora-calm"},{"id":"mine","name":"我的","levels":{}}]""".trimMargin()).apply()
+        val changed = load().state.changedPresets.single()
+        assertEquals("雨夜专注", changed.name)
+        assertTrue(changed.builtIn)
+        prefs.edit().putString("changedPresets", "{").apply()
+        assertEquals(builtInPresets, load().state.soundPresets)
     }
 }

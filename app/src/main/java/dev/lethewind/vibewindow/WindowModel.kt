@@ -26,9 +26,18 @@ data class FocusState(
     val resting: Boolean = false,
     val running: Boolean = false,
     val remainingSeconds: Int = 25 * 60,
-    val completed: Int = 0
+    val completed: Int = 0,
+    /** Length of an interval that began before the durations changed. Zero when it follows them. */
+    val heldMinutes: Int = 0
 ) {
-    val durationSeconds: Int get() = (if (resting) breakMinutes else workMinutes) * 60
+    val durationSeconds: Int
+        get() = (if (heldMinutes > 0) heldMinutes else if (resting) breakMinutes else workMinutes) * 60
+}
+
+/** Finished work of one local calendar day, as an epoch day. */
+data class FocusDay(val day: Long = 0, val rounds: Int = 0, val minutes: Int = 0) {
+    fun on(today: Long) = if (day == today) this else FocusDay(today)
+    fun plus(workMinutes: Int) = copy(rounds = rounds + 1, minutes = minutes + workMinutes)
 }
 
 data class WindowState(
@@ -37,6 +46,8 @@ data class WindowState(
     val soundtrackMuted: Boolean = true,
     val soundtrackLevel: Float = .5f,
     val coexist: Boolean = false,
+    /** Native head-tracked spatial audio; off until switched on. */
+    val spatialAudio: Boolean = false,
     val preview: DayPeriod? = null,
     val period: DayPeriod = DayPeriod.DAY,
     val frame: FrameStyle = FrameStyle.PORTAL,
@@ -50,8 +61,10 @@ data class WindowState(
     val focusVisible: Boolean = false,
     val placement: Placement = Placement.SPLIT,
     val hour24: Boolean = true,
+    val clockDate: Boolean = false,
     val clockBrightness: Float = 0.85f,
     val focus: FocusState = FocusState(),
+    val focusDay: FocusDay = FocusDay(),
     val sleepMinutes: Int = 0,
     val sleepRemainingSeconds: Int = 0,
     val controlsVisible: Boolean = true,
@@ -62,12 +75,21 @@ data class WindowState(
     val controlsResting: Boolean = false,
     val focusChime: Boolean = true,
     val customPresets: List<SoundPreset> = emptyList(),
+    /** Own versions of the built-in presets, under the built-in ids. The originals stay in the code. */
+    val changedPresets: List<SoundPreset> = emptyList(),
     val presetId: String? = null,
     val gallery: List<LocalMedia> = emptyList(),
     val rotationMinutes: Int = 0
 ) {
-    val soundPresets: List<SoundPreset> get() = builtInPresets + customPresets
+    val soundPresets: List<SoundPreset>
+        get() = builtInPresets.map { original -> changedPresets.firstOrNull { it.id == original.id } ?: original } +
+            customPresets
     val soundPreset: SoundPreset? get() = soundPresets.firstOrNull { it.id == presetId }
+    /** A saved change to any built-in preset, or an unsaved one to the preset in use. */
+    val canRestorePresets: Boolean
+        get() = changedPresets.isNotEmpty() || builtInPresets.any {
+            it.id == presetId && (it.levels != levels || it.period != preview)
+        }
     /** Position of the current file among the collected ones, or -1. */
     val galleryIndex: Int get() = media?.let { current -> gallery.indexOfFirst { it.uri == current.uri } } ?: -1
     val soundtrackGain: Float
@@ -83,6 +105,7 @@ interface WindowActions {
     fun setSoundtrackMuted(muted: Boolean)
     fun setSoundtrackLevel(value: Float)
     fun setCoexist(enabled: Boolean)
+    fun setSpatialAudio(enabled: Boolean) = Unit
     fun setLevel(track: Track, value: Float)
     fun toggleMute()
     fun savePreset()
@@ -92,6 +115,8 @@ interface WindowActions {
     fun applySoundPreset(id: String)
     fun renameSoundPreset(id: String, name: String)
     fun deleteSoundPreset(id: String)
+    /** Every built-in preset returns to its original. Own presets are never touched. */
+    fun restoreBuiltInPresets() = Unit
     fun toggleCollected()
     /** One step through the collected files: 1 is the next, -1 the previous. */
     fun stepGallery(direction: Int)
@@ -101,12 +126,18 @@ interface WindowActions {
     fun showFocus(visible: Boolean)
     fun setPlacement(placement: Placement)
     fun setHour24(enabled: Boolean)
+    fun setClockDate(visible: Boolean) = Unit
     fun setClockBrightness(value: Float)
+    /** An interval that has begun keeps its length. The next one follows. */
     fun setDurations(workMinutes: Int, breakMinutes: Int)
     fun toggleFocus()
     fun resetFocus()
+    /** Clears today's rounds and minutes. The timer carries on. */
+    fun clearFocusDay() = Unit
     fun setFocusChime(enabled: Boolean)
     fun setSleep(minutes: Int)
+    /** Gives a running countdown another quarter of an hour. */
+    fun extendSleep() = Unit
     fun toggleControls()
     fun setControlsPinned(pinned: Boolean)
     fun toggleCompact()

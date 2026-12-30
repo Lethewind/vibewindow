@@ -3,7 +3,10 @@ package dev.lethewind.vibewindow.audio
 import dev.lethewind.vibewindow.Scene
 import dev.lethewind.vibewindow.Track
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -83,15 +86,61 @@ private class Gain {
 
 internal class Voice(val track: Track, private val source: SoundSource, val position: Binaural) {
     private val gain = Gain()
+    // A short FIFO of generated frames, so that two renderers can read the same
+    // samples while one crossfades into the other. Empty in steady state.
+    private val samples = FloatArray(FIFO)
+    private val gains = FloatArray(FIFO)
+    private var written = 0
+    private var read = 0
+    private var marked = 0
 
-    fun clearGain() = gain.clear()
+    fun clearGain() {
+        gain.clear()
+        read = written
+    }
+
+    fun mark() {
+        marked = read
+    }
+
+    fun rewind() {
+        read = marked
+    }
+
+    // While two renderers overlap, each keeps its own place in the same samples.
+    private var other = 0
+
+    fun fork() {
+        other = read
+    }
+
+    fun swap() {
+        val here = read
+        read = other
+        other = here
+    }
+
+    private val silent get() = gain.silent && read == written
+
+    private fun pull(): Int {
+        if (read == written) {
+            val slot = written and (FIFO - 1)
+            samples[slot] = source.next()
+            gains[slot] = gain.next()
+            written++
+        }
+        return read++ and (FIFO - 1)
+    }
 
     fun writeMono(positions: FloatBuffer, planar: FloatBuffer, level: Float): Boolean {
         gain.rampTo(level)
-        val active = !gain.silent
+        val active = !silent
         position.writeSource(positions, active)
         if (active) {
-            repeat(PicoBridge.BLOCK) { planar.put(source.next() * gain.next()) }
+            repeat(PicoBridge.BLOCK) {
+                val slot = pull()
+                planar.put(samples[slot] * gains[slot])
+            }
         } else {
             repeat(PicoBridge.BLOCK) { planar.put(0f) }
         }
@@ -100,12 +149,17 @@ internal class Voice(val track: Track, private val source: SoundSource, val posi
 
     fun addTo(stereo: FloatArray, level: Float): Boolean {
         gain.rampTo(level)
-        if (gain.silent) return false
+        if (silent) return false
         position.beginBlock(stereo.size / 2)
         for (i in stereo.indices step 2) {
-            position.add(source.next(), gain.next(), stereo, i)
+            val slot = pull()
+            position.add(samples[slot], gains[slot], stereo, i)
         }
         return true
+    }
+
+    private companion object {
+        const val FIFO = 2048
     }
 }
 
@@ -127,45 +181,189 @@ internal fun limiterGain(left: Float, right: Float): Float {
     return (0.72f + 0.24f * (excess / (excess + 0.24f))) / peak
 }
 
+private const val POSE_SLOTS = 16
+
+/** 20 ms between engines. */
+internal const val SWITCH_FRAMES = BLOCK_FRAMES * 2
+
 internal class SoundscapeMixer(
     private val voices: Array<Voice> = soundField(),
-    private var pico: PicoRenderer? = null
+    private var pico: PicoRenderer? = null,
+    /** Receives a renderer the audio loop has finished with. */
+    private val retire: (PicoRenderer) -> Unit = { it.reportAndClose() }
 ) : AutoCloseable {
     private val master = Gain()
     private val bell = Chime()
     val ringing: Boolean get() = bell.ringing
     val muted: Boolean get() = master.silent
 
+    // Other threads hand things over here; the audio loop never takes a monitor.
+    private class Switch(val renderer: PicoRenderer?)
+    private val requested = AtomicReference<Switch?>()
+    // Single producer, single consumer, preallocated.
+    private val poses = Array(POSE_SLOTS) {
+        ByteBuffer.allocateDirect(PicoBridge.POSE_BYTES).order(ByteOrder.nativeOrder())
+    }
+    private val written = AtomicInteger()
+    private val consumed = AtomicInteger()
+    private var lastPoseNs = Long.MIN_VALUE // pose producer only
+    @Volatile private var accepting = pico != null
+    @Volatile var yaw = 0f
+    private var previous: PicoRenderer? = null
+    private var fade = 0
+    private val scratch = FloatArray(BLOCK_FRAMES * 2)
+    private var lastLeft = 0f
+    private var lastRight = 0f
+    private var holdLeft = 0f
+    private var holdRight = 0f
+    private var hold = 0
+
     @JvmOverloads
     fun chime(resting: Boolean = true) = bell.strike(resting)
 
-    // Close on the rendering thread after synchronizing with the sole pose producer.
-    @Synchronized
-    fun pushPose(pose: ByteBuffer): Boolean = pico?.pushPose(pose) ?: false
-
-    @Synchronized
-    override fun close() {
-        pico?.close()
-        pico = null
+    fun pushPose(pose: ByteBuffer): Boolean {
+        if (!accepting || pose.remaining() < PicoBridge.POSE_BYTES) return false
+        // Same rejection rule as the native queue, answered on the producer's thread.
+        val start = pose.position()
+        val time = pose.getLong(start)
+        if (time <= lastPoseNs) return false
+        for (field in 0 until 7) if (!pose.getFloat(start + 8 + 4 * field).isFinite()) return false
+        lastPoseNs = time
+        val head = written.get()
+        // Full only while the loop sleeps; a later sample follows within one frame.
+        if (head - consumed.get() >= POSE_SLOTS) return true
+        val slot = poses[head and (POSE_SLOTS - 1)]
+        for (word in 0 until PicoBridge.POSE_BYTES / 4) slot.putInt(word * 4, pose.getInt(start + word * 4))
+        written.set(head + 1)
+        return true
     }
 
-    private fun mixVoices(stereo: FloatArray, mix: Mix, startNs: Long): Boolean {
-        val renderer = pico
+    /** Any thread. The audio loop crossfades to [renderer], or to the Kotlin path for null. */
+    fun switchTo(renderer: PicoRenderer?) {
+        requested.getAndSet(Switch(renderer))?.renderer?.let(retire)
+    }
+
+    /** Call once the audio loop has stopped. */
+    override fun close() {
+        accepting = false
+        requested.getAndSet(null)?.renderer?.close()
+        previous?.close()
+        previous = null
+        pico?.close()
+        pico = null
+        fade = 0
+        consumed.set(written.get())
+    }
+
+    private fun take() {
+        if (fade > 0) return
+        val next = requested.getAndSet(null) ?: return
+        if (next.renderer === pico) return
+        for (voice in voices) voice.fork()
+        previous = pico
+        previous?.fadeRoom()
+        pico = next.renderer
+        accepting = pico != null
+        fade = SWITCH_FRAMES
+        // The Kotlin path was idle while the native one played; drop its stale echoes.
+        if (pico == null) for (voice in voices) voice.position.clear()
+    }
+
+    private fun path(renderer: PicoRenderer?, stereo: FloatArray, mix: Mix, startNs: Long): Boolean {
         if (renderer != null) {
-            try {
-                return renderer.render(voices, mix, stereo, startNs)
-            } catch (error: IllegalStateException) {
-                PicoRenderer.fallback(renderer.route, "embedded_verified", error)
-            } catch (error: LinkageError) {
-                PicoRenderer.fallback(renderer.route, "embedded_verified", error)
-            }
-            close()
-            stereo.fill(0f)
+            renderer.yaw = yaw
+            return renderer.render(voices, mix, stereo, startNs)
         }
         var playing = false
         for (voice in voices) {
             if (voice.addTo(stereo, mix[voice.track])) playing = true
         }
+        return playing
+    }
+
+    // A failed renderer is dropped and the Kotlin path replays the same frames.
+    private fun safePath(renderer: PicoRenderer?, stereo: FloatArray, mix: Mix, startNs: Long): Boolean {
+        for (voice in voices) voice.mark()
+        if (renderer != null) {
+            try {
+                return path(renderer, stereo, mix, startNs)
+            } catch (error: IllegalStateException) {
+                drop(renderer, error)
+            } catch (error: LinkageError) {
+                drop(renderer, error)
+            }
+            for (voice in voices) {
+                voice.rewind()
+                voice.position.clear()
+            }
+            stereo.fill(0f)
+        }
+        return path(null, stereo, mix, startNs)
+    }
+
+    private fun drop(renderer: PicoRenderer, error: Throwable) {
+        if (renderer === pico) {
+            pico = null
+            accepting = false
+        }
+        if (renderer === previous) previous = null
+        // Glide from the last sample heard into the Kotlin path.
+        holdLeft = lastLeft
+        holdRight = lastRight
+        hold = SWITCH_FRAMES / 2
+        renderer.failure = error // reported by whoever retires it, off this thread
+        retire(renderer)
+    }
+
+    private fun mixVoices(stereo: FloatArray, mix: Mix, startNs: Long): Boolean {
+        take()
+        var tail = consumed.get()
+        val head = written.get()
+        while (tail != head) {
+            pico?.pushPose(poses[tail and (POSE_SLOTS - 1)])
+            tail++
+        }
+        consumed.set(tail)
+        var playing: Boolean
+        if (fade > 0) {
+            val old = previous
+            for (voice in voices) voice.swap()
+            var outgoing: Boolean
+            try {
+                outgoing = path(old, stereo, mix, startNs)
+            } catch (error: IllegalStateException) {
+                outgoing = false
+                if (old != null) drop(old, error)
+            }
+            for (voice in voices) voice.swap()
+            // The loop always renders BLOCK_FRAMES, so the scratch block matches.
+            check(stereo.size == scratch.size)
+            scratch.fill(0f)
+            val incoming = safePath(pico, scratch, mix, startNs)
+            for (i in stereo.indices step 2) {
+                val t = 1f - maxOf(fade - i / 2, 0) / SWITCH_FRAMES.toFloat()
+                stereo[i] += t * (scratch[i] - stereo[i])
+                stereo[i + 1] += t * (scratch[i + 1] - stereo[i + 1])
+            }
+            fade = maxOf(fade - stereo.size / 2, 0)
+            if (fade == 0) {
+                previous?.let(retire)
+                previous = null
+            }
+            playing = outgoing || incoming
+        } else {
+            playing = safePath(pico, stereo, mix, startNs)
+        }
+        var i = 0
+        while (hold > 0 && i < stereo.size) {
+            val t = hold / (SWITCH_FRAMES / 2f)
+            stereo[i] += t * (holdLeft - stereo[i])
+            stereo[i + 1] += t * (holdRight - stereo[i + 1])
+            hold--
+            i += 2
+        }
+        lastLeft = stereo[stereo.size - 2]
+        lastRight = stereo[stereo.size - 1]
         return playing
     }
 

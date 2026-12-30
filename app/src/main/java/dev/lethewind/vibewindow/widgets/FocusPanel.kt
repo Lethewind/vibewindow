@@ -14,6 +14,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import dev.lethewind.vibewindow.Backdrop
 import dev.lethewind.vibewindow.CHAMPAGNE
+import dev.lethewind.vibewindow.FocusDay
 import dev.lethewind.vibewindow.FocusState
 import dev.lethewind.vibewindow.Glass
 import dev.lethewind.vibewindow.PEARL
@@ -50,10 +51,11 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
         fontFeatureSettings = "tnum"
     }
     private var lastState: FocusState? = null
+    private var lastDay: FocusDay? = null
     private var phase = ""
     private var remaining = ""
     private var rounds = ""
-    private var statistics = ""
+    private var today = ""
     private var sweep = 0f
     private var accent = PEARL
     private val pane = Glass(this, backdrop, 30, clarity = .8f)
@@ -112,23 +114,26 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
             setOnClickListener { action() }
         }
 
-    fun bind(state: FocusState, chime: Boolean = true) {
+    fun bind(state: FocusState, day: FocusDay, chime: Boolean = true) {
         if (this.chime != chime) {
             this.chime = chime
             bell.showBell()
         }
+        if (lastDay != day) {
+            lastDay = day
+            today = "今日 ${day.rounds} 轮 · ${day.minutes} 分钟"
+            stateDescription = today
+            invalidate()
+        }
         if (lastState == state) return
         if (lastState?.running != state.running) toggle.text = if (state.running) "暂停" else "开始"
-        if (lastState?.completed != state.completed) {
-            rounds = "${state.completed} 轮"
-            statistics = "已完成 $rounds"
-        }
+        if (lastState?.completed != state.completed) rounds = "${state.completed} 轮"
         lastState = state
         phase = if (state.resting) "休息" else "专注"
         accent = if (state.resting) CHAMPAGNE else PEARL
         val seconds = state.remainingSeconds.coerceAtLeast(0)
         remaining = String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
-        contentDescription = "$phase，剩余 $remaining，$statistics"
+        contentDescription = "$phase，剩余 $remaining，已完成 $rounds"
         sweep = 360f * (seconds.toFloat() / state.durationSeconds.coerceAtLeast(1)).coerceIn(0f, 1f)
         time.textSize = 44f
         val textWidth = time.measureText(remaining)
@@ -140,9 +145,9 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
         setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
         if (bare) return
         val gap = minOf(dp(8), measuredWidth / 24, measuredHeight / 12)
-        val rowHeight = minOf(dp(48), measuredHeight / 2)
+        val rowHeight = minOf(dp(56), measuredHeight / 2)
         // A narrow card keeps its two words. The widget panel has the same switch.
-        val side = if (measuredWidth < dp(200)) 0 else dp(48)
+        val side = if (measuredWidth < dp(200)) 0 else dp(56)
         bell.measureExactly(side, if (side == 0) 0 else rowHeight)
         val space = measuredWidth - gap * 3 - if (side == 0) 0 else side + gap
         val primaryWidth = space * 55 / 100
@@ -195,7 +200,9 @@ internal class FocusPanel(context: Context, actions: WindowActions, backdrop: Ba
         canvas.drawText(remaining, 154f, 46f, time)
         label.color = SILVER
         label.textSize = if (narrow) 18f else 13f
-        canvas.drawText(statistics, 154f, 68f, label)
+        val textWidth = label.measureText(today)
+        if (textWidth > 140f) label.textSize *= 140f / textWidth
+        canvas.drawText(today, 154f, 68f, label)
     }
 
     // A hairline orbit, then the time left as pure white light with a bead where it is passing.

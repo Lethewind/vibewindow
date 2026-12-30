@@ -99,10 +99,10 @@ class ControlDeck internal constructor(
         val viewport = MeasureSpec.getSize(widthMeasureSpec)
         val available = (viewport - dp(if (viewport < dp(320)) 8 else 24)).coerceAtLeast(0)
         val compact = MeasureSpec.getSize(heightMeasureSpec) < dp(280)
-        val dockHeight = maxOf(dp(if (compact) 60 else 64), dp(45) + sleep.lineHeight)
+        val dockHeight = maxOf(dp(if (compact) 68 else 72), dp(45) + sleep.lineHeight)
         val inset = dp(if (compact) 4 else 20)
         (dock.layoutParams as LayoutParams).apply {
-            width = minOf(available, dp(456))
+            width = minOf(available, dp(480))
             height = dockHeight
             bottomMargin = inset
         }
@@ -120,7 +120,18 @@ class ControlDeck internal constructor(
         val timed = state.hasSleepTimer
         if (sleep.isActivated != timed) {
             sleep.isActivated = timed
-            sleep.stateDescription = if (timed) "定时中" else "未开启"
+            if (!timed) {
+                sleep.text = "睡眠"
+                sleep.stateDescription = "未开启"
+            }
+        }
+        if (timed) {
+            val seconds = state.sleepRemainingSeconds
+            val left = if (seconds > 60) "${(seconds + 59) / 60} 分钟" else "$seconds 秒"
+            if (sleep.text.toString() != left) {
+                sleep.text = left
+                sleep.stateDescription = "定时中，剩余 $left"
+            }
         }
         if (pin.isSelected != state.controlsPinned) {
             pin.isSelected = state.controlsPinned

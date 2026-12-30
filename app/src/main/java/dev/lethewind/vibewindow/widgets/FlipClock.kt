@@ -17,6 +17,7 @@ import dev.lethewind.vibewindow.Backdrop
 import dev.lethewind.vibewindow.Glass
 import dev.lethewind.vibewindow.PEARL
 import dev.lethewind.vibewindow.fade
+import java.time.LocalDate
 import java.time.LocalTime
 import java.util.Locale
 import kotlin.math.PI
@@ -29,6 +30,7 @@ import kotlin.math.sin
 internal class FlipClock(
     context: Context,
     backdrop: Backdrop? = null,
+    private val currentDate: () -> LocalDate = { LocalDate.now() },
     private val currentTime: () -> LocalTime = { LocalTime.now() }
 ) : View(context) {
     private val number = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -71,6 +73,8 @@ internal class FlipClock(
     private var digits = ""
     private var previous = ""
     private var meridiem = ""
+    private var dated = false
+    private var date = ""
     private var turn = 1f
     private val flip = ValueAnimator.ofFloat(0f, 1f).apply {
         duration = 480L
@@ -81,8 +85,9 @@ internal class FlipClock(
     }
 
     /** In the unadorned view the numerals float on their own, without a pane. */
-    fun bind(use24Hour: Boolean, brightness: Float, bare: Boolean = false) {
+    fun bind(use24Hour: Boolean, brightness: Float, bare: Boolean = false, showDate: Boolean = false) {
         hour24 = use24Hour
+        dated = showDate
         val housed = if (bare) null else housing
         if (background !== housed) background = housed
         val bright = brightness.coerceIn(0f, 1f)
@@ -109,6 +114,7 @@ internal class FlipClock(
         if (isVisible) {
             context.registerReceiver(timeChanges, IntentFilter(Intent.ACTION_TIME_TICK).apply {
                 addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_DATE_CHANGED)
                 addAction(Intent.ACTION_TIMEZONE_CHANGED)
             })
             updateTime(animate = false)
@@ -128,19 +134,27 @@ internal class FlipClock(
             else -> "PM"
         }
         val next = hour * 100 + now.minute
-        if (displayed == next && suffix == meridiem) return
+        val day = if (dated) currentDate().let {
+            "${it.monthValue}月${it.dayOfMonth}日 周${WEEKDAYS[it.dayOfWeek.value - 1]}"
+        } else ""
+        if (displayed == next && suffix == meridiem && day == date) return
+        val sameTime = displayed == next && suffix == meridiem
+        date = day
+        meridiem = suffix
+        contentDescription = listOf(String.format(Locale.ROOT, "%02d:%02d", hour, now.minute), suffix, day)
+            .filter { it.isNotEmpty() }.joinToString(" ")
+        invalidate()
+        // A new date never interrupts the turn of the numerals.
+        if (sameTime) return
         flip.cancel()
         displayed = next
         previous = digits
         digits = String.format(Locale.ROOT, "%04d", next)
-        meridiem = suffix
-        contentDescription = "${digits.take(2)}:${digits.takeLast(2)} $meridiem".trimEnd()
         turn = 1f
         if (animate && previous.isNotEmpty() && previous != digits) {
             turn = 0f
             flip.start()
         }
-        invalidate()
     }
 
     private fun blend(from: Int, to: Int, share: Float): Int {
@@ -179,10 +193,17 @@ internal class FlipClock(
             ink.color = numeral.fade(glow * .8f)
             canvas.drawCircle(116f, side * 9.5f, 1.9f, ink)
         }
-        if (meridiem.isNotEmpty()) {
-            period.color = numeral.fade(glow * .75f)
-            if (bare) period.setShadowLayer(4f, 0f, .5f, 0x90000000.toInt()) else period.clearShadowLayer()
-            canvas.drawText(meridiem, 217f, 22.5f, period)
+        canvas.restore()
+        if (meridiem.isEmpty() && date.isEmpty()) return
+        canvas.save()
+        canvas.scale(width.toFloat() / FACE_WIDTH, height.toFloat() / CLOCK_HEIGHT)
+        period.color = numeral.fade(glow)
+        if (bare) period.setShadowLayer(7f, 0f, 0f, 0xE0000000.toInt()) else period.clearShadowLayer()
+        period.textSize = 12f
+        // Small print needs a denser shadow than the numerals. Repeated passes deepen it over snow.
+        repeat(if (bare) 3 else 1) {
+            if (meridiem.isNotEmpty()) canvas.drawText(meridiem, 204f, CLOCK_HEIGHT / 2f + 22.5f, period)
+            if (date.isNotEmpty()) canvas.drawText(date, FACE_WIDTH / 2f, 88f, period)
         }
         canvas.restore()
     }
@@ -217,5 +238,6 @@ internal class FlipClock(
         const val PITCH = 39f
         const val COLON = 8.5f
         const val SLIT = .5f
+        const val WEEKDAYS = "一二三四五六日"
     }
 }

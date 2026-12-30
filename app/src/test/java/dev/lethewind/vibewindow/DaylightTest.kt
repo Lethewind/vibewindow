@@ -51,4 +51,39 @@ class DaylightTest {
         assertEquals(0f, night.mix(levels).getValue(Track.RAIL))
         assertTrue(night.gains.getValue(Track.THUNDER) < night.gains.getValue(Track.FIRE))
     }
+
+    @Test fun midnightIsSeamlessAndEveryWindowClosesExactlyAtItsEdges() {
+        val night = DayPeriod.NIGHT.ambience
+        for (time in listOf(LocalTime.of(23, 45), LocalTime.of(23, 59, 59), LocalTime.MAX, LocalTime.MIDNIGHT,
+            LocalTime.of(0, 0, 1), LocalTime.of(0, 15), LocalTime.of(4, 45))) {
+            assertEquals(time.toString(), night, daylight(time))
+        }
+        for (period in DayPeriod.entries) {
+            val start = LocalTime.of(period.startHour, 0)
+            val before = DayPeriod.at(start.minusSeconds(1)).ambience
+            assertEquals(before, daylight(start.minusMinutes(15).minusNanos(1)))
+            assertEquals(period.ambience, daylight(start.plusMinutes(15).plusNanos(1)))
+        }
+    }
+
+    @Test fun lightAndTracksNeverStepWithinAWholeDay() {
+        var previous = daylight(LocalTime.MAX)
+        for (second in 0 until 86_400 step 5) {
+            val time = LocalTime.ofSecondOfDay(second.toLong())
+            val current = daylight(time)
+            assertTrue("$time", abs(current.warmth - previous.warmth) < .002f)
+            assertTrue("$time", abs(current.shade - previous.shade) < .002f)
+            for (track in Track.entries) {
+                assertTrue("$time $track", abs(current.gains.getValue(track) - previous.gains.getValue(track)) < .005f)
+            }
+            previous = current
+        }
+    }
+
+    @Test fun fractionsOfASecondMoveDawnAndDuskForward() {
+        for (hour in listOf(5, 17)) {
+            val time = LocalTime.of(hour, 0)
+            assertTrue(daylight(time.plusNanos(900_000_000)).warmth > daylight(time).warmth)
+        }
+    }
 }
